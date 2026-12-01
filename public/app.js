@@ -1,0 +1,317 @@
+// China purchase tracker: front end (vanilla JS, no build step)
+'use strict';
+let ME = null, T = I18N.ar, LAST_MSG = 0, POLL = null;
+const $app = document.getElementById('app');
+
+// ---------- helpers ----------
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'class') el.className = v;
+    else if (k === 'style') el.style.cssText = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const k of kids.flat(Infinity)) if (k != null && k !== false) el.append(k instanceof Node ? k : String(k));
+  return el;
+}
+async function api(path, opts = {}) {
+  const res = await fetch(path, { credentials: 'same-origin', headers: opts.body && !(opts.body instanceof Blob) ? { 'content-type': 'application/json' } : {}, ...opts, body: opts.body && !(opts.body instanceof Blob) ? JSON.stringify(opts.body) : opts.body });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && path !== '/api/login') { ME = null; render(); }
+  if (!res.ok) throw Object.assign(new Error(data.error || 'error'), { data, status: res.status });
+  return data;
+}
+async function upload(file) {
+  const r = await fetch('/api/upload', { method: 'POST', body: file, headers: { 'content-type': file.type || 'application/octet-stream' }, credentials: 'same-origin' });
+  if (!r.ok) throw new Error('upload');
+  return (await r.json()).file;
+}
+const fileUrl = (f) => '/files/' + f.split('/').map(encodeURIComponent).join('/');
+const isImg = (f) => /\.(jpe?g|png|webp|gif|heic)$/i.test(f || '');
+const fmt = (n, d = 0) => n == null || isNaN(n) ? '—' : Number(n).toLocaleString(ME && ME.role === 'owner' ? 'ar-EG' : 'en-US', { maximumFractionDigits: d });
+const when = (iso) => iso ? new Date(iso).toLocaleString(ME && ME.role === 'owner' ? 'ar-EG' : 'en-GB', { dateStyle: 'short', timeStyle: 'short' }) : '';
+const STATUS_COLOR = { requested: '#5C6668', bought: '#2459A6', domestic: '#5B3FA6', warehouse: '#B45309', photos: '#0E5E63', qc_ok: '#0E7C66', shipped: '#1B2426', arrived: '#0E7C66', rated: '#0E7C66' };
+const FLOW = ['requested', 'bought', 'domestic', 'warehouse', 'photos', 'qc_ok', 'shipped', 'arrived', 'rated'];
+const badge = (s) => h('span', { class: 'badge', style: `background:${STATUS_COLOR[s]}` }, T.status[s]);
+function pickFile(accept, cb) { const i = h('input', { type: 'file', accept, style: 'display:none', onchange: () => i.files[0] && cb(i.files[0]) }); document.body.append(i); i.click(); setTimeout(() => i.remove(), 60000); }
+function modal(...content) { const m = h('div', { class: 'modal', onclick: (e) => e.target === m && m.remove() }, h('div', { class: 'sheet' }, ...content)); document.body.append(m); return m; }
+
+// Show each person the message in their own language (translation is filled in by the assistant)
+const msgText = (m) => ME.role === 'owner' ? (m.body_ar || m.body) : (m.body_en || m.body);
+
+// ---------- routing ----------
+const tabsFor = () => ME.role === 'owner' ? ['chat', 'items', 'suppliers', 'ledger', 'report'] : ['tasks', 'chat', 'items', 'ledger'];
+function route() { const [p, id] = location.hash.slice(2).split('/'); return { page: p || tabsFor()[0], id }; }
+window.addEventListener('hashchange', render);
+
+async function boot() {
+  try { ME = await api('/api/me'); } catch { ME = null; }
+  render();
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
+
+function shell(title, sub, body, extra) {
+  T = ME.role === 'owner' ? I18N.ar : I18N.en;
+  document.documentElement.lang = ME.role === 'owner' ? 'ar' : 'en';
+  document.documentElement.dir = T.dir;
+  const { page } = route();
+  $app.replaceChildren(
+    h('header', { class: 'top' }, h('div', { class: 'grow' }, h('h1', {}, title), sub ? h('div', { class: 'sub' }, sub) : null),
+      h('button', { class: 'btn small', onclick: async () => { await api('/api/logout', { method: 'POST' }); ME = null; render(); } }, T.logout)),
+    h('main', {}, body),
+    ...(extra ? [extra] : []),
+    h('nav', { class: 'tabs' }, tabsFor().map(t => h('a', { href: '#/' + t, class: page === t ? 'on' : '' }, T.tabs[t])))
+  );
+}
+
+async function render() {
+  clearInterval(POLL); POLL = null;
+  if (!ME) return renderLogin();
+  const { page, id } = route();
+  try {
+    if (page === 'chat') return await renderChat();
+    if (page === 'items' && id) return await renderItem(Number(id));
+    if (page === 'items') return await renderItems();
+    if (page === 'tasks') return await renderTasks();
+    if (page === 'suppliers') return await renderSuppliers();
+    if (page === 'ledger') return await renderLedger();
+    if (page === 'report') return await renderReport();
+    location.hash = '#/' + tabsFor()[0];
+  } catch (e) { console.error(e); }
+}
+
+// ---------- login ----------
+function renderLogin() {
+  T = I18N.ar; document.documentElement.dir = 'rtl';
+  let role = 'owner';
+  const pin = h('input', { type: 'password', inputmode: 'numeric', autocomplete: 'current-password', id: 'pin' });
+  const err = h('div', { class: 'err' });
+  const chips = h('div', { class: 'row' },
+    h('button', { class: 'chip on', onclick: (e) => { role = 'owner'; sel(e); } }, 'د. محمود'),
+    h('button', { class: 'chip', onclick: (e) => { role = 'agent'; sel(e); } }, 'Agent'));
+  function sel(e) { chips.querySelectorAll('.chip').forEach(c => c.classList.remove('on')); e.target.classList.add('on'); }
+  $app.replaceChildren(h('header', { class: 'top' }, h('h1', {}, 'متابعة الشراء من الصين · China Purchase Tracker')),
+    h('main', {}, h('div', { class: 'card' }, h('div', {}, 'من أنت؟ · Who are you?'), chips,
+      h('label', { for: 'pin' }, 'الرقم السري · PIN', pin), err,
+      h('button', { class: 'btn primary', onclick: async () => {
+        try { await api('/api/login', { method: 'POST', body: { role, pin: pin.value } }); ME = await api('/api/me'); location.hash = ''; render(); }
+        catch { err.textContent = 'الرقم السري غير صحيح · Wrong PIN'; }
+      } }, 'دخول · Log in'))));
+}
+
+// ---------- chat ----------
+async function renderChat() {
+  const list = h('div', { class: 'chat' });
+  const shown = new Map();
+  LAST_MSG = 0;
+  const input = h('input', { placeholder: ME.ai ? T.typeMsgAi : T.typeMsg, 'aria-label': T.typeMsg, class: 'grow' });
+  const sendText = async () => { if (!input.value.trim()) return; await api('/api/messages', { method: 'POST', body: { body: input.value } }); input.value = ''; await poll(); };
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') sendText(); });
+  const composer = h('div', { class: 'composer' },
+    h('button', { class: 'btn', 'aria-label': T.photo, onclick: () => pickFile('image/*', async (f) => { const file = await upload(f); await api('/api/messages', { method: 'POST', body: { file, body: '' } }); await poll(); }) }, '📷'),
+    ME.role === 'owner' ? h('button', { class: 'btn', onclick: newItemDialog }, '+ ' + T.newItem) : null,
+    input, h('button', { class: 'btn primary', onclick: sendText }, T.send));
+  shell(T.tabs.chat, ME.role === 'owner' ? T.agent + ' + ' + T.owner : 'Dr. Mahmoud', [list, h('div', { style: 'height:60px' })], composer);
+  async function poll() {
+    // Re-read the last few messages too, so translations that arrive later replace the original text
+    const msgs = await api('/api/messages?after=' + Math.max(0, LAST_MSG - 15));
+    let added = false;
+    for (const m of msgs) {
+      const sig = m.id + '|' + (m.body_ar || '') + '|' + (m.body_en || '');
+      const old = shown.get(m.id);
+      if (old && old.sig === sig) continue;
+      if (!old) added = true;
+      LAST_MSG = Math.max(LAST_MSG, m.id);
+      const cls = m.by_role === 'system' ? 'system' : m.by_role === ME.role ? 'me' : 'them';
+      const who = m.by_role === 'system' ? '🤖' : m.by_role === 'owner' ? T.owner : T.agent;
+      const el = (h('div', { class: 'msg ' + cls },
+        m.file ? (isImg(m.file) ? h('img', { src: fileUrl(m.file), alt: '' }) : h('a', { href: fileUrl(m.file), target: '_blank' }, '📎')) : null,
+        msgText(m) ? h('div', {}, msgText(m)) : null,
+        m.by_role !== 'system' && m.by_role !== ME.role && msgText(m) !== m.body && m.body ? h('div', { class: 'muted', style: 'margin-top:4px' }, m.body) : null,
+        m.item_id ? h('a', { href: '#/items/' + m.item_id }, '#' + m.item_id + ' ›') : null,
+        h('div', { class: 'meta' }, who + ' · ' + when(m.created_at))));
+      if (old) old.el.replaceWith(el); else list.append(el);
+      shown.set(m.id, { el, sig });
+    }
+    if (added) window.scrollTo(0, document.body.scrollHeight);
+  }
+  await poll();
+  POLL = setInterval(poll, 4000);
+}
+
+function newItemDialog() {
+  let file = null;
+  const title = h('input', { id: 'ni-title' }), qty = h('input', { id: 'ni-qty', type: 'number', min: '1', value: '1' }), link = h('input', { id: 'ni-link', type: 'url' });
+  const prev = h('div', { class: 'thumb' }, T.photo);
+  const m = modal(h('h2', { style: 'margin:0;font-size:17px' }, T.newItemTitle),
+    h('button', { class: 'btn', onclick: () => pickFile('image/*', async (f) => { file = await upload(f); prev.replaceChildren(h('img', { src: fileUrl(file), class: 'thumb', alt: '' })); }) }, '📷 ' + T.photo), prev,
+    h('label', { for: 'ni-title' }, T.title, title), h('label', { for: 'ni-qty' }, T.qty, qty), h('label', { for: 'ni-link' }, T.link, link),
+    h('div', { class: 'row' }, h('button', { class: 'btn primary grow', onclick: async () => {
+      if (!title.value.trim() && !file) return;
+      const r = await api('/api/messages', { method: 'POST', body: { new_item: true, title: title.value, body: title.value, qty: qty.value, link: link.value, file } });
+      m.remove(); location.hash = '#/items/' + r.item_id;
+    } }, T.create), h('button', { class: 'btn', onclick: () => m.remove() }, T.cancel)));
+}
+
+// ---------- items ----------
+let FILTER = 'all';
+const GROUPS = { all: null, requested: ['requested'], transit: ['bought', 'domestic'], waiting: ['warehouse', 'photos'], ready: ['qc_ok'], done: ['shipped', 'arrived', 'rated'] };
+const GROUP_LABEL = () => ({ all: T.all, requested: T.status.requested, transit: T.status.domestic, waiting: T.need.warehouse_photo, ready: T.status.qc_ok, done: T.status.shipped });
+
+async function renderItems() {
+  const items = await api('/api/items');
+  const count = (g) => items.filter(i => GROUPS[g].includes(i.status)).length;
+  const listEl = h('div', { style: 'display:flex;flex-direction:column;gap:10px' });
+  const draw = () => listEl.replaceChildren(...items.filter(i => !GROUPS[FILTER] || GROUPS[FILTER].includes(i.status)).map(itemRow), items.length ? '' : h('div', { class: 'muted' }, T.empty));
+  const chips = h('div', { class: 'chips' }, Object.keys(GROUPS).map(g => h('button', { class: 'chip' + (FILTER === g ? ' on' : ''), onclick: (e) => { FILTER = g; chips.querySelectorAll('.chip').forEach(c => c.classList.remove('on')); e.target.classList.add('on'); draw(); } }, GROUP_LABEL()[g])));
+  shell(T.tabs.items, null, [
+    h('div', { class: 'grid4' }, [['requested', T.status.requested], ['transit', T.status.domestic], ['waiting', T.need.warehouse_photo], ['ready', T.status.qc_ok]].map(([g, l]) => h('div', { class: 'stat' }, h('b', {}, count(g)), h('span', {}, l)))),
+    chips, listEl]);
+  draw();
+}
+function itemRow(i) {
+  return h('a', { href: '#/items/' + i.id, class: 'card', style: 'flex-direction:row;align-items:center;text-decoration:none;color:inherit' },
+    i.image ? h('img', { class: 'thumb', src: fileUrl(i.image), alt: '' }) : h('div', { class: 'thumb' }, '#' + i.id),
+    h('div', { class: 'grow' }, h('div', { style: 'font-weight:600' }, '#' + i.id + ' · ' + i.title),
+      h('div', { class: i.missing.length ? 'err' : 'muted' }, i.missing.length ? T.missingTitle + ': ' + i.missing.map(k => T.need[k]).join('، ') : (i.supplier ? i.supplier.name : ''))),
+    badge(i.status));
+}
+
+async function renderItem(id) {
+  const it = await api('/api/items/' + id);
+  const refresh = () => renderItem(id);
+  const at = FLOW.indexOf(it.status);
+  const nextS = FLOW[at + 1];
+  const err = h('div', { class: 'err' });
+  const ownerOnly = ['qc_ok', 'rated'];
+  const canAdvance = nextS && (ME.role === 'owner' || !ownerOnly.includes(nextS));
+  const advance = async () => {
+    try { await api(`/api/items/${id}/status`, { method: 'POST', body: { to: nextS } }); refresh(); }
+    catch (e) { err.textContent = T.missingTitle + ': ' + (e.data.missing || []).map(k => T.need[k]).join('، '); }
+  };
+  const patch = async (body) => { await api('/api/items/' + id, { method: 'PATCH', body }); refresh(); };
+  const addProof = (type, accept) => pickFile(accept, async (f) => { const file = await upload(f); await api(`/api/items/${id}/proofs`, { method: 'POST', body: { type, file } }); refresh(); });
+  const field = (key, label, val, type = 'number') => { const i = h('input', { id: 'f-' + key, type, value: val ?? '', step: 'any' }); i.addEventListener('change', () => patch({ [key]: i.value })); return h('label', { for: 'f-' + key }, label, i); };
+
+  // Missing requirements (what the app is asking the agent for)
+  const missingCard = it.missing.length ? h('div', { class: ME.role === 'agent' ? 'notice' : 'alert' }, h('b', {}, T.missingTitle + ':'), h('div', {}, it.missing.map(k => '• ' + T.need[k]).join('\n'))) : null;
+
+  // Supplier and purchase details
+  const sup = it.supplier;
+  const supForm = (() => {
+    if (sup) return h('div', {}, h('b', {}, sup.name), ' · ', sup.platform, ' ', sup.link ? h('a', { href: sup.link, target: '_blank', rel: 'noopener' }, '↗') : null, sup.contact ? h('div', { class: 'muted' }, sup.contact) : null);
+    const n = h('input', { id: 's-n' }), pl = h('select', { id: 's-p' }, ['1688', 'Taobao', 'Alibaba', 'AliExpress', 'Pinduoduo', 'WeChat', 'Other'].map(x => h('option', {}, x))), ln = h('input', { id: 's-l', type: 'url' }), ct = h('input', { id: 's-c' });
+    return h('div', { style: 'display:flex;flex-direction:column;gap:8px' }, h('label', { for: 's-n' }, T.supName, n), h('label', { for: 's-p' }, T.platform, pl), h('label', { for: 's-l' }, T.need.store_link, ln), h('label', { for: 's-c' }, T.contact, ct),
+      h('button', { class: 'btn primary', onclick: () => n.value && patch({ supplier: { name: n.value, platform: pl.value, link: ln.value, contact: ct.value } }) }, T.save));
+  })();
+  const pm = h('select', { id: 'f-pm', onchange: (e) => patch({ payment_method: e.target.value }) }, h('option', { value: '' }, '—'), Object.entries(T.pm).map(([k, v]) => h('option', { value: k, selected: it.payment_method === k }, v)));
+
+  // Proofs
+  const proofBtns = ['payment', 'supplier_card', 'chat_screenshot', 'warehouse_photo', 'qc_media'].map(t => h('button', { class: 'btn small', onclick: () => addProof(t, 'image/*,video/*,application/pdf') }, '+ ' + T.proofType[t]));
+  const proofs = h('div', { class: 'row', style: 'flex-wrap:wrap' }, it.proofs.map(p => h('div', { style: 'display:flex;flex-direction:column;align-items:center;font-size:11px;gap:2px;max-width:80px' },
+    p.file ? (isImg(p.file) ? h('a', { href: fileUrl(p.file), target: '_blank' }, h('img', { class: 'proofimg', src: fileUrl(p.file), alt: T.proofType[p.type] })) : h('a', { href: fileUrl(p.file), target: '_blank' }, '📎')) : h('a', { href: p.value, target: '_blank', rel: 'noopener' }, '🔗'),
+    T.proofType[p.type] || p.type)));
+
+  // Costs
+  const c = it.costs;
+  const costRows = [[T.goods, fmt(c.goods_rmb, 2) + ' ¥'], [T.domestic, fmt(c.domestic_rmb, 2) + ' ¥'], [T.commission + ' ' + fmt(c.commission_rate * 100) + '%', fmt(c.commission_rmb, 2) + ' ¥'], [T.totalRmb, fmt(c.total_rmb, 2) + ' ¥']];
+  if (ME.role === 'owner') costRows.push([T.totalEgp, fmt(c.total_egp, 0)], [T.unitEgp, fmt(c.unit_cost_egp, 2)], [T.margin, c.margin == null ? '—' : fmt(c.margin * 100, 1) + '%']);
+
+  // Assistant checks
+  const checks = (it.ai_checks || []).map(c => {
+    const r = c.result, bad = c.kind === 'proof' ? r.flags.length > 0 : r.verdict !== 'looks_ok';
+    return h('div', { class: bad ? 'alert' : 'good' }, h('b', {}, (c.kind === 'proof' ? T.aiProof : T.aiQc) + ' · ' + when(c.created_at)),
+      h('div', {}, ME.role === 'owner' ? r.summary_ar : (c.kind === 'qc' ? (r.question_for_agent_en || 'Looks OK') : (r.flags.length ? 'Please clarify: ' + r.flags.join(', ').replace(/_/g, ' ') : 'OK'))));
+  });
+
+  // QC compare
+  const qc = it.proofs.filter(p => p.type === 'qc_media' || p.type === 'warehouse_photo');
+
+  shell('#' + it.id + ' · ' + it.title, (it.qty || 1) + ' × · ' + T.status[it.status], [
+    h('a', { href: '#/items' }, '‹ ' + T.back),
+    missingCard,
+    h('div', { class: 'card steps' }, h('b', {}, T.steps), FLOW.map((s, i) => h('div', { class: 's' }, h('span', { class: 'dot ' + (i < at ? 'done' : i === at ? 'now' : '') }), h('span', { class: 'grow' }, T.status[s]), h('span', { class: 'muted' }, when(it[{ bought: 'bought_at', domestic: 'domestic_at', warehouse: 'warehouse_at', photos: 'photos_at', qc_ok: 'qc_at', shipped: 'shipped_at', arrived: 'arrived_at', rated: 'rated_at' }[s] || 'created_at'])))),
+      canAdvance && nextS !== 'rated' ? h('button', { class: 'btn primary', onclick: advance }, T.next[nextS]) : null, err),
+    h('div', { class: 'card' }, h('b', {}, T.supplier), supForm, h('label', { for: 'f-pm' }, T.paymentMethod, pm),
+      h('div', { class: 'grid2' }, field('unit_price_rmb', T.unitPrice, it.unit_price_rmb), field('qty', T.qty, it.qty)),
+      h('div', { class: 'grid2' }, field('courier', T.courier, it.courier, 'text'), field('tracking_no', T.trackingNo, it.tracking_no, 'text')),
+      field('domestic_ship_rmb', T.domShip, it.domestic_ship_rmb)),
+    checks.length ? h('div', { class: 'card' }, h('b', {}, T.aiTitle), checks) : null,
+    h('div', { class: 'card' }, h('b', {}, T.proofs), proofs, h('div', { class: 'row', style: 'flex-wrap:wrap' }, proofBtns)),
+    qc.length && it.image ? h('div', { class: 'card' }, h('b', {}, T.status.qc_ok), h('div', { class: 'grid2' }, h('img', { src: fileUrl(it.image), style: 'width:100%;border-radius:10px', alt: '' }), isImg(qc[qc.length - 1].file) ? h('img', { src: fileUrl(qc[qc.length - 1].file), style: 'width:100%;border-radius:10px', alt: '' }) : h('a', { href: fileUrl(qc[qc.length - 1].file), target: '_blank' }, '▶'))) : null,
+    h('div', { class: 'card' }, h('b', {}, T.cost), costRows.map(([l, v]) => h('div', { class: 'row between' }, h('span', {}, l), h('b', {}, v))),
+      ME.role === 'owner' ? h('div', { class: 'grid2' }, field('intl_ship_egp', T.intl, it.intl_ship_egp), field('customs_egp', T.customs, it.customs_egp), field('sell_price_egp', T.sell, it.sell_price_egp)) : null),
+    ME.role === 'owner' && ['arrived', 'rated'].includes(it.status) ? h('div', { class: 'card' }, h('b', {}, T.rating),
+      h('div', { class: 'row' }, ['good', 'ok', 'bad'].map(r => h('button', { class: 'btn grow' + (it.rating === r ? ' primary' : ''), onclick: async () => { await api('/api/items/' + id, { method: 'PATCH', body: { rating: r } }); if (it.status === 'arrived') await api(`/api/items/${id}/status`, { method: 'POST', body: { to: 'rated' } }); refresh(); } }, T[r]))),
+      field('rating_note', T.note, it.rating_note, 'text')) : null,
+    it.image ? h('img', { src: fileUrl(it.image), style: 'width:100%;border-radius:14px', alt: it.title }) : null,
+    it.link ? h('a', { href: it.link, target: '_blank', rel: 'noopener' }, it.link) : null
+  ]);
+}
+
+// ---------- agent tasks ----------
+async function renderTasks() {
+  const items = await api('/api/items');
+  const todo = items.filter(i => (i.missing.length || i.status === 'requested') && !['arrived', 'rated'].includes(i.status));
+  const notes = await api('/api/notifications');
+  shell(T.tabs.tasks, todo.length + ' items need action', [
+    todo.length ? todo.map(i => h('a', { href: '#/items/' + i.id, class: 'card', style: 'text-decoration:none;color:inherit' },
+      h('div', { class: 'row between' }, h('b', {}, '#' + i.id + ' ' + i.title), badge(i.status)),
+      i.status === 'requested' ? h('div', {}, 'New request: find the best offer, then mark as bought.') : null,
+      i.missing.length ? h('div', { class: 'err' }, T.missingTitle + ': ' + i.missing.map(k => T.need[k]).join(', ')) : null)) : h('div', { class: 'good' }, 'All done. Thank you!'),
+    h('div', { class: 'card' }, h('b', {}, T.notifications), notes.slice(0, 15).map(n => h('div', { class: 'muted', style: 'white-space:pre-wrap' }, when(n.created_at) + ' · ' + n.text)))
+  ]);
+}
+
+// ---------- suppliers ----------
+async function renderSuppliers() {
+  const sups = await api('/api/suppliers');
+  shell(T.tabs.suppliers, null, sups.length ? sups.map(s => h('div', { class: 'card' },
+    h('div', { class: 'row between' }, h('div', {}, h('b', { dir: 'ltr' }, s.name), h('div', { class: 'muted' }, s.platform + ' · ' + s.orders + ' ' + T.orders)),
+      h('span', { class: 'badge', style: 'background:' + (s.score == null ? '#5C6668' : s.score >= 8 ? '#0E7C66' : s.score >= 6 ? '#2459A6' : '#9B1C1C') }, s.score == null ? '—' : fmt(s.score, 1) + '/10')),
+    s.avg_domestic_days != null ? h('div', { class: 'muted' }, T.avgDays + ': ' + fmt(s.avg_domestic_days, 1)) : null,
+    s.link ? h('a', { href: s.link, target: '_blank', rel: 'noopener' }, s.link) : null,
+    s.warn ? h('div', { class: 'alert' }, T.warn) : null)) : h('div', { class: 'muted' }, T.empty));
+}
+
+// ---------- ledger ----------
+async function renderLedger() {
+  const L = await api('/api/ledger');
+  const amt = h('input', { id: 'l-amt', type: 'number', step: 'any' }), note = h('input', { id: 'l-note' });
+  shell(T.tabs.ledger, null, [
+    h('div', { class: 'grid4', style: 'grid-template-columns:repeat(3,minmax(0,1fr))' },
+      h('div', { class: 'stat' }, h('span', {}, T.sent), h('b', {}, fmt(L.sent) + ' ¥')),
+      h('div', { class: 'stat' }, h('span', {}, T.spent + ' + ' + T.commission), h('b', {}, fmt(L.spent + L.commission) + ' ¥')),
+      h('div', { class: 'stat', style: 'background:#fff;color:#0E3B3D;border:1px solid #D8D3C8' }, h('span', { style: 'color:#3F5557' }, T.balance), h('b', {}, fmt(L.balance) + ' ¥'))),
+    L.unproven.length ? h('div', { class: 'notice' }, T.unproven + ': ', L.unproven.map(u => h('a', { href: '#/items/' + u.id, style: 'margin-inline-end:8px' }, '#' + u.id))) : null,
+    ME.role === 'owner' ? h('div', { class: 'card' }, h('b', {}, T.addTransfer), h('div', { class: 'grid2' }, h('label', { for: 'l-amt' }, T.amount, amt), h('label', { for: 'l-note' }, T.note, note)),
+      h('button', { class: 'btn primary', onclick: async () => { if (!amt.value) return; await api('/api/ledger', { method: 'POST', body: { kind: 'transfer_in', amount_rmb: amt.value, note: note.value } }); renderLedger(); } }, T.save)) : null,
+    L.rows.map(r => h('div', { class: 'card', style: 'flex-direction:row;align-items:center' },
+      h('div', { class: 'grow' }, h('div', { style: 'font-weight:600' }, r.kind === 'transfer_in' ? T.sent : (r.item_id ? '#' + r.item_id + ' ' + (r.title || '') : r.note)), h('div', { class: 'muted' }, when(r.created_at) + (r.note ? ' · ' + r.note : ''))),
+      h('b', { dir: 'ltr', style: 'color:' + (r.kind === 'transfer_in' ? '#0E7C66' : '#1B2426') }, (r.kind === 'transfer_in' ? '+' : '-') + fmt(r.amount_rmb, 2) + ' ¥')))
+  ]);
+}
+
+// ---------- report (owner) ----------
+async function renderReport() {
+  const R = await api('/api/report');
+  const notes = await api('/api/notifications');
+  const rate = h('input', { id: 'r-rate', type: 'number', step: 'any', value: ME.settings.egp_per_rmb || '' });
+  shell(T.tabs.report, T.week, [
+    h('div', { class: 'card grid2', style: 'display:grid' },
+      h('div', {}, h('div', { class: 'muted' }, T.newItems), h('b', { style: 'font-size:20px' }, fmt(R.new_this_week))),
+      h('div', {}, h('div', { class: 'muted' }, T.toWarehouse), h('b', { style: 'font-size:20px' }, fmt(R.to_warehouse_this_week))),
+      h('div', {}, h('div', { class: 'muted' }, T.weekSpent), h('b', { style: 'font-size:20px' }, fmt(R.spent_week_rmb) + ' ¥')),
+      h('div', {}, h('div', { class: 'muted' }, T.commission), h('b', { style: 'font-size:20px' }, fmt(R.commission_week_rmb) + ' ¥'))),
+    R.attention.length ? h('div', { class: 'alert' }, h('b', {}, T.attention), R.attention.map(a => h('div', {}, h('a', { href: '#/items/' + a.id }, '#' + a.id + ' ' + a.title), ': ' + a.missing.map(k => T.need[k]).join('، ')))) : null,
+    R.consolidation ? h('div', { class: 'good' }, h('b', {}, T.consolidate), h('div', {}, T.consolidateText.replace('{ready}', R.consolidation.ready.map(x => '#' + x.id).join('، ') || '—').replace('{soon}', R.consolidation.soon.map(x => '#' + x.id).join('، ') || '—'))) : null,
+    h('div', { class: 'card' }, h('b', {}, T.notifications), notes.slice(0, 20).map(n => h('div', { class: 'muted', style: 'white-space:pre-wrap' }, when(n.created_at) + ' · ' + n.text)),
+      h('button', { class: 'btn', onclick: async () => { await api('/api/reminders/run', { method: 'POST' }); renderReport(); } }, T.runReminders)),
+    h('div', { class: 'card' }, h('b', {}, T.settings), h('label', { for: 'r-rate' }, T.rate, rate),
+      h('button', { class: 'btn primary', onclick: async () => { await api('/api/settings', { method: 'POST', body: { egp_per_rmb: rate.value } }); ME = await api('/api/me'); renderReport(); } }, T.save))
+  ]);
+}
+
+boot();

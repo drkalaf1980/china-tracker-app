@@ -1,0 +1,15 @@
+{
+  "name": "china-purchase-tracker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Chat + order tracking app between Dr. Mahmoud and his China sourcing agent",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node --no-warnings server.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.15.0"
+  }
+}

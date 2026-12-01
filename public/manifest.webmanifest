@@ -1,0 +1,9 @@
+{
+  "name": "متابعة الشراء من الصين",
+  "short_name": "متابعة الصين",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F4F2ED",
+  "theme_color": "#0E3B3D",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

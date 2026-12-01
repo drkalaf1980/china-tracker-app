@@ -1,0 +1,443 @@
+// China purchase tracking app: server (zero dependencies, Node 22+)
+'use strict';
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { DatabaseSync } = require('node:sqlite');
+const ai = require('./ai');
+
+const PORT = Number(process.env.PORT || 8080);
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const REMINDER_HOUR = Number(process.env.REMINDER_HOUR || 9); // local hour in TZ below
+const TZ = process.env.APP_TZ || 'Africa/Cairo';
+const STALL_DAYS = Number(process.env.STALL_DAYS || 2);
+const MAX_UPLOAD = 25 * 1024 * 1024;
+
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+const db = new DatabaseSync(path.join(DATA_DIR, 'app.db'));
+db.exec(`
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, role TEXT UNIQUE, name TEXT, pin_hash TEXT, token TEXT);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS suppliers(id INTEGER PRIMARY KEY, name TEXT, platform TEXT, link TEXT, contact TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS items(
+  id INTEGER PRIMARY KEY, title TEXT, qty INTEGER DEFAULT 1, image TEXT, link TEXT,
+  status TEXT DEFAULT 'requested', supplier_id INTEGER, payment_method TEXT,
+  unit_price_rmb REAL, domestic_ship_rmb REAL, intl_ship_egp REAL, customs_egp REAL, sell_price_egp REAL,
+  courier TEXT, tracking_no TEXT, tracking_status TEXT, tracking_updated_at TEXT,
+  rating TEXT, rating_note TEXT, created_at TEXT, updated_at TEXT,
+  bought_at TEXT, domestic_at TEXT, warehouse_at TEXT, photos_at TEXT, qc_at TEXT, shipped_at TEXT, arrived_at TEXT, rated_at TEXT);
+CREATE TABLE IF NOT EXISTS proofs(id INTEGER PRIMARY KEY, item_id INTEGER, type TEXT, value TEXT, file TEXT, by_role TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, by_role TEXT, kind TEXT, body TEXT, body_ar TEXT, file TEXT, item_id INTEGER, created_at TEXT);
+CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, kind TEXT, item_id INTEGER, amount_rmb REAL, note TEXT, file TEXT, by_role TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS ai_checks(id INTEGER PRIMARY KEY, item_id INTEGER, proof_id INTEGER, kind TEXT, result TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY, role TEXT, item_id INTEGER, text TEXT, read INTEGER DEFAULT 0, created_at TEXT);
+`);
+
+// Columns added after the first release
+for (const [t, c] of [['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT']]) {
+  try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${c}`); } catch { /* already there */ }
+}
+const now = () => new Date().toISOString();
+const q = (sql, ...a) => db.prepare(sql).all(...a);
+const q1 = (sql, ...a) => db.prepare(sql).get(...a);
+const run = (sql, ...a) => db.prepare(sql).run(...a);
+const getSetting = (k, d) => { const r = q1('SELECT value FROM settings WHERE key=?', k); return r ? r.value : d; };
+const setSetting = (k, v) => run('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', k, String(v));
+if (!getSetting('commission')) setSetting('commission', '0.05');
+if (!getSetting('egp_per_rmb')) setSetting('egp_per_rmb', '0');
+
+// ---------- auth ----------
+const hashPin = (pin) => crypto.createHash('sha256').update('cat-salt:' + pin).digest('hex');
+function ensureUser(role, name, pin) {
+  const u = q1('SELECT * FROM users WHERE role=?', role);
+  if (!u && pin) run('INSERT INTO users(role,name,pin_hash) VALUES(?,?,?)', role, name, hashPin(pin));
+  else if (u && pin && u.pin_hash !== hashPin(pin)) run('UPDATE users SET pin_hash=? WHERE role=?', hashPin(pin), role);
+}
+ensureUser('owner', process.env.OWNER_NAME || 'Dr. Mahmoud', process.env.OWNER_PIN);
+ensureUser('agent', process.env.AGENT_NAME || 'Agent', process.env.AGENT_PIN);
+
+function userFrom(req) {
+  const m = /(?:^|;\s*)tok=([a-f0-9]+)/.exec(req.headers.cookie || '');
+  const tok = m ? m[1] : (req.headers['x-token'] || '');
+  return tok ? q1('SELECT id,role,name FROM users WHERE token=?', tok) : null;
+}
+
+// ---------- workflow ----------
+const FLOW = ['requested', 'bought', 'domestic', 'warehouse', 'photos', 'qc_ok', 'shipped', 'arrived', 'rated'];
+const STAMP = { bought: 'bought_at', domestic: 'domestic_at', warehouse: 'warehouse_at', photos: 'photos_at', qc_ok: 'qc_at', shipped: 'shipped_at', arrived: 'arrived_at', rated: 'rated_at' };
+const DIRECT = ['wechat_pay', 'alipay_direct', 'bank_direct'];
+
+function proofsOf(id) { return q('SELECT * FROM proofs WHERE item_id=? ORDER BY id', id); }
+function has(proofs, type) { return proofs.some(p => p.type === type); }
+
+// What is still required from the agent for an item, given its status.
+function missing(item, proofs = proofsOf(item.id)) {
+  const m = [];
+  const at = FLOW.indexOf(item.status);
+  if (at >= 1) {
+    if (!item.supplier_id) m.push('supplier');
+    if (!has(proofs, 'store_link')) m.push('store_link');
+    if (!has(proofs, 'payment')) m.push('payment');
+    if (DIRECT.includes(item.payment_method) && !has(proofs, 'supplier_card')) m.push('supplier_card');
+    if (item.unit_price_rmb == null) m.push('price');
+    if (!item.tracking_no && at < FLOW.indexOf('warehouse')) m.push('tracking_no');
+  }
+  if (item.status === 'warehouse' && !has(proofs, 'warehouse_photo')) m.push('warehouse_photo');
+  if (item.status === 'photos' && !has(proofs, 'qc_media')) m.push('qc_media');
+  return m;
+}
+
+// Gate checks before moving to a status. Returns list of missing requirements.
+function gate(item, to, proofs) {
+  const need = [];
+  if (to === 'bought') {
+    if (!item.supplier_id) need.push('supplier');
+    if (!has(proofs, 'store_link')) need.push('store_link');
+    if (!has(proofs, 'payment')) need.push('payment');
+    if (DIRECT.includes(item.payment_method) && !has(proofs, 'supplier_card')) need.push('supplier_card');
+    if (item.unit_price_rmb == null) need.push('price');
+  }
+  if (to === 'domestic' && !item.tracking_no) need.push('tracking_no');
+  if (to === 'photos' && !has(proofs, 'warehouse_photo')) need.push('warehouse_photo');
+  if (to === 'qc_ok' && !has(proofs, 'qc_media')) need.push('qc_media');
+  if (to === 'rated' && !item.rating) need.push('rating');
+  return need;
+}
+
+function costs(item) {
+  const c = Number(getSetting('commission', '0.05'));
+  const rate = Number(getSetting('egp_per_rmb', '0')) || null;
+  const qty = item.qty || 1;
+  const goods = item.unit_price_rmb != null ? item.unit_price_rmb * qty : null;
+  const dom = item.domestic_ship_rmb || 0;
+  const commission = goods != null ? (goods + dom) * c : null;
+  const totalRmb = goods != null ? goods + dom + commission : null;
+  const totalEgp = totalRmb != null && rate ? totalRmb * rate + (item.intl_ship_egp || 0) + (item.customs_egp || 0) : null;
+  const unitEgp = totalEgp != null ? totalEgp / qty : null;
+  const margin = unitEgp != null && item.sell_price_egp ? (item.sell_price_egp - unitEgp) / item.sell_price_egp : null;
+  return { commission_rate: c, egp_per_rmb: rate, goods_rmb: goods, domestic_rmb: dom, commission_rmb: commission, total_rmb: totalRmb, total_egp: totalEgp, unit_cost_egp: unitEgp, margin };
+}
+
+function itemView(item) {
+  const proofs = proofsOf(item.id);
+  const supplier = item.supplier_id ? q1('SELECT * FROM suppliers WHERE id=?', item.supplier_id) : null;
+  const checks = q('SELECT * FROM ai_checks WHERE item_id=? ORDER BY id DESC', item.id).map(c => ({ ...c, result: JSON.parse(c.result) }));
+  return { ...item, proofs, supplier, missing: missing(item, proofs), costs: costs(item), ai_checks: checks };
+}
+
+function sysMsg(body, item_id = null, body_ar = null) {
+  run('INSERT INTO messages(by_role,kind,body,body_ar,item_id,created_at) VALUES(?,?,?,?,?,?)', 'system', 'system', body, body_ar, item_id, now());
+}
+function notify(role, text, item_id = null) {
+  run('INSERT INTO notifications(role,item_id,text,created_at) VALUES(?,?,?,?)', role, item_id, text, now());
+}
+
+// ---------- daily reminders ----------
+const LABEL_EN = { supplier: 'supplier details', store_link: 'supplier store link', payment: 'order page or payment receipt', supplier_card: "supplier's shop page / business card (direct transfer)", price: 'unit price', tracking_no: 'domestic tracking number', warehouse_photo: 'warehouse photos', qc_media: 'photos/video from all sides before shipping' };
+const LABEL_AR = { supplier: 'بيانات المورد', store_link: 'لينك محل المورد', payment: 'إيصال الدفع', supplier_card: 'كارت المورد', price: 'السعر', tracking_no: 'رقم الشحنة المحلية', warehouse_photo: 'صور المخزن', qc_media: 'صور/فيديو فحص الجودة' };
+const STATUS_AR = { requested: 'لم يُشترَ', bought: 'اشتُري', domestic: 'بدأ الشحن المحلي', warehouse: 'وصل المخزن', photos: 'الصور مرفوعة', qc_ok: 'الجودة سليمة', shipped: 'شُحن دولياً', arrived: 'وصل لك', rated: 'تم التقييم' };
+const daysSince = (iso) => iso ? Math.floor((Date.now() - Date.parse(iso)) / 86400000) : 0;
+
+function runReminders() {
+  const items = q("SELECT * FROM items WHERE status NOT IN ('arrived','rated')");
+  const agentLines = [], ownerLines = [];
+  for (const it of items) {
+    const miss = missing(it);
+    if (it.status === 'requested' && daysSince(it.created_at) >= 1) {
+      agentLines.push(`#${it.id} ${it.title}: new request waiting ${daysSince(it.created_at)} day(s). Please reply with an offer.`);
+      ownerLines.push(`#${it.id} ${it.title}: لم يُشترَ بعد (${daysSince(it.created_at)} يوم)`);
+    }
+    if (miss.length) {
+      agentLines.push(`#${it.id} ${it.title}: please upload ${miss.map(k => LABEL_EN[k]).join(', ')}.`);
+      ownerLines.push(`#${it.id} ${it.title}: ناقص ${miss.map(k => LABEL_AR[k]).join('، ')}`);
+      notify('agent', `#${it.id}: missing ${miss.map(k => LABEL_EN[k]).join(', ')}`, it.id);
+    }
+    if (it.status === 'domestic' && daysSince(it.tracking_updated_at || it.domestic_at) >= STALL_DAYS) {
+      ownerLines.push(`#${it.id} ${it.title}: الشحنة المحلية بدون تحديث منذ ${daysSince(it.tracking_updated_at || it.domestic_at)} يوم`);
+      agentLines.push(`#${it.id} ${it.title}: domestic shipment has no update for ${daysSince(it.tracking_updated_at || it.domestic_at)} days. Please check with the supplier.`);
+    }
+  }
+  if (agentLines.length) sysMsg('Daily reminder for the agent:\n' + agentLines.map(l => '• ' + l).join('\n'), null, 'تذكير يومي أُرسل للوكيل:\n' + ownerLines.map(l => '• ' + l).join('\n'));
+  if (ownerLines.length) notify('owner', 'ملخص اليوم:\n' + ownerLines.join('\n'));
+  setSetting('last_reminder', now());
+  return { agent: agentLines.length, owner: ownerLines.length };
+}
+function localDateHour() {
+  const f = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hour12: false });
+  const p = Object.fromEntries(f.formatToParts(new Date()).map(x => [x.type, x.value]));
+  return { date: `${p.year}-${p.month}-${p.day}`, hour: Number(p.hour) % 24 };
+}
+setInterval(() => {
+  const { date, hour } = localDateHour();
+  if (hour >= REMINDER_HOUR && getSetting('last_reminder_date') !== date) { setSetting('last_reminder_date', date); runReminders(); }
+}, 60 * 1000).unref();
+
+// ---------- AI hooks (run in the background; the app works without them) ----------
+const AI_PREFIX = /^\s*@(ai|مساعد|المساعد)(?=[\s:,،]|$)[:,،]?\s*/i;
+function bg(label, fn) { if (!ai.enabled) return; fn().catch(e => console.error('[ai]', label, e.message)); }
+
+function aiOnMessage(msgId, role, text) {
+  if (AI_PREFIX.test(text)) {
+    return bg('answer', async () => {
+      const snapshot = q('SELECT * FROM items ORDER BY id DESC LIMIT 200').map(itemView).map(i => ({ id: i.id, title: i.title, qty: i.qty, status: i.status, missing: i.missing, supplier: i.supplier && i.supplier.name, unit_price_rmb: i.unit_price_rmb, costs: i.costs, created_at: i.created_at, bought_at: i.bought_at, warehouse_at: i.warehouse_at, rating: i.rating }));
+      const lang = role === 'owner' ? 'ar' : 'en';
+      const reply = await ai.answer(text.replace(AI_PREFIX, ''), snapshot, lang);
+      if (lang === 'ar') sysMsg(reply, null, reply); else sysMsg(reply);
+    });
+  }
+  bg('translate', async () => {
+    const t = await ai.translate(text);
+    run('UPDATE messages SET body_ar=?, body_en=? WHERE id=?', t.arabic, t.english, msgId);
+  });
+}
+
+function aiOnProof(itemId, proofId) {
+  bg('proof', async () => {
+    const proof = q1('SELECT * FROM proofs WHERE id=?', proofId);
+    const item = q1('SELECT * FROM items WHERE id=?', itemId);
+    if (!proof || !item || !proof.file) return;
+    if (['payment', 'supplier_card', 'chat_screenshot'].includes(proof.type)) {
+      const supplier = item.supplier_id ? q1('SELECT * FROM suppliers WHERE id=?', item.supplier_id) : null;
+      const r = await ai.checkProof(UPLOAD_DIR, item, proof, supplier);
+      if (!r) return;
+      run('INSERT INTO ai_checks(item_id,proof_id,kind,result,created_at) VALUES(?,?,?,?,?)', itemId, proofId, 'proof', JSON.stringify(r), now());
+      const warn = r.flags.length ? '⚠️ ' : '✓ ';
+      sysMsg(`#${itemId}: assistant checked the ${LABEL_EN[proof.type] || proof.type}.` + (r.flags.length ? ` Please clarify: ${r.flags.join(', ').replace(/_/g, ' ')}.` : ''), itemId, `${warn}#${itemId} مراجعة المساعد: ${r.summary_ar}`);
+      if (r.flags.length) notify('owner', `⚠️ #${itemId} ${item.title}: ${r.summary_ar}`, itemId);
+    }
+    if (['warehouse_photo', 'qc_media'].includes(proof.type) && item.image) {
+      const r = await ai.compareQC(UPLOAD_DIR, item, proof.file);
+      if (!r) return;
+      run('INSERT INTO ai_checks(item_id,proof_id,kind,result,created_at) VALUES(?,?,?,?,?)', itemId, proofId, 'qc', JSON.stringify(r), now());
+      sysMsg(r.question_for_agent_en ? `#${itemId} quality check: ${r.question_for_agent_en}` : `#${itemId}: warehouse photo checked against the original.`, itemId, `${r.verdict === 'looks_ok' ? '✓' : '⚠️'} #${itemId} فحص الجودة: ${r.summary_ar}`);
+      if (r.verdict !== 'looks_ok') notify('owner', `⚠️ #${itemId} ${item.title}: ${r.summary_ar}`, itemId);
+    }
+  });
+}
+
+// ---------- http helpers ----------
+function send(res, code, obj, headers = {}) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', ...headers });
+  res.end(body);
+}
+function readBody(req, limit = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = []; let n = 0;
+    req.on('data', c => { n += c.length; if (n > limit) { reject(Object.assign(new Error('too large'), { code: 413 })); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+async function json(req) { const b = await readBody(req); return b.length ? JSON.parse(b.toString('utf8')) : {}; }
+const EXT = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif', 'image/heic': '.heic', 'video/mp4': '.mp4', 'video/quicktime': '.mov', 'application/pdf': '.pdf' };
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.heic': 'image/heic', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.pdf': 'application/pdf' };
+
+function serveFile(res, file, cache = 'no-cache') {
+  fs.stat(file, (err, st) => {
+    if (err || !st.isFile()) { res.writeHead(404); return res.end('not found'); }
+    res.writeHead(200, { 'content-type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream', 'content-length': st.size, 'cache-control': cache, 'x-content-type-options': 'nosniff' });
+    fs.createReadStream(file).pipe(res);
+  });
+}
+
+const num = (v) => (v === '' || v == null ? null : Number(v));
+const OWNER_ONLY = new Set(['qc_ok', 'rated']);
+
+// ---------- routes ----------
+async function api(req, res, url, user) {
+  const p = url.pathname, m = req.method;
+  let r;
+
+  if (p === '/api/login' && m === 'POST') {
+    const { role, pin } = await json(req);
+    const u = q1('SELECT * FROM users WHERE role=?', role);
+    if (!u || u.pin_hash !== hashPin(String(pin || ''))) return send(res, 401, { error: 'bad_pin' });
+    const tok = crypto.randomBytes(24).toString('hex');
+    run('UPDATE users SET token=? WHERE id=?', tok, u.id);
+    return send(res, 200, { role: u.role, name: u.name }, { 'set-cookie': `tok=${tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000` });
+  }
+  if (!user) return send(res, 401, { error: 'login' });
+  const role = user.role;
+
+  if (p === '/api/me') return send(res, 200, { ...user, ai: ai.enabled, settings: { commission: Number(getSetting('commission')), egp_per_rmb: Number(getSetting('egp_per_rmb')) } });
+  if (p === '/api/logout' && m === 'POST') { run('UPDATE users SET token=NULL WHERE id=?', user.id); return send(res, 200, {}, { 'set-cookie': 'tok=; Path=/; Max-Age=0' }); }
+
+  if (p === '/api/upload' && m === 'POST') {
+    const type = (req.headers['content-type'] || '').split(';')[0].trim();
+    const ext = EXT[type];
+    if (!ext) return send(res, 415, { error: 'unsupported_type' });
+    const buf = await readBody(req, MAX_UPLOAD);
+    const day = now().slice(0, 10);
+    fs.mkdirSync(path.join(UPLOAD_DIR, day), { recursive: true });
+    const name = `${day}/${Date.now()}-${role}-${crypto.randomBytes(4).toString('hex')}${ext}`;
+    fs.writeFileSync(path.join(UPLOAD_DIR, name), buf);
+    return send(res, 200, { file: name });
+  }
+
+  if (p === '/api/messages' && m === 'GET') {
+    const after = Number(url.searchParams.get('after') || 0);
+    return send(res, 200, q('SELECT * FROM messages WHERE id>? ORDER BY id DESC LIMIT 200', after).reverse());
+  }
+  if (p === '/api/messages' && m === 'POST') {
+    const b = await json(req);
+    let itemId = b.item_id || null;
+    if (b.new_item && role === 'owner') {
+      // A photo or product name from Dr. Mahmoud becomes a new tracked item
+      const info = run('INSERT INTO items(title,qty,image,link,created_at,updated_at) VALUES(?,?,?,?,?,?)', String(b.title || b.body || 'Product').slice(0, 120), Number(b.qty) || 1, b.file || null, b.link || null, now(), now());
+      itemId = Number(info.lastInsertRowid);
+    }
+    const mi = run('INSERT INTO messages(by_role,kind,body,file,item_id,created_at) VALUES(?,?,?,?,?,?)', role, b.file ? 'image' : 'text', b.body || '', b.file || null, itemId, now());
+    if (b.body) aiOnMessage(Number(mi.lastInsertRowid), role, String(b.body));
+    if (b.new_item && role === 'owner') {
+      sysMsg(`New request #${itemId}: ${b.title || b.body || ''}. Agent: please find the best offer. When you buy, upload the supplier store link and payment receipt.`, itemId, `طلب جديد #${itemId}: ${b.title || b.body || ''}. طلبت من الوكيل أفضل عرض، وعند الشراء يرفع لينك المحل وإيصال الدفع.`);
+      notify('agent', `New request #${itemId}`, itemId);
+    }
+    return send(res, 200, { ok: true, item_id: itemId });
+  }
+
+  if (p === '/api/items' && m === 'GET') {
+    return send(res, 200, q('SELECT * FROM items ORDER BY id DESC').map(itemView));
+  }
+  if ((r = /^\/api\/items\/(\d+)$/.exec(p))) {
+    const id = Number(r[1]);
+    const item = q1('SELECT * FROM items WHERE id=?', id);
+    if (!item) return send(res, 404, { error: 'not_found' });
+    if (m === 'GET') return send(res, 200, itemView(item));
+    if (m === 'PATCH') {
+      const b = await json(req);
+      const agentFields = ['supplier_id', 'payment_method', 'unit_price_rmb', 'domestic_ship_rmb', 'courier', 'tracking_no', 'qty'];
+      const ownerFields = ['title', 'qty', 'link', 'intl_ship_egp', 'customs_egp', 'sell_price_egp', 'rating', 'rating_note', 'supplier_id', 'unit_price_rmb'];
+      const allowed = role === 'owner' ? new Set([...ownerFields, ...agentFields]) : new Set(agentFields);
+      const numeric = new Set(['supplier_id', 'unit_price_rmb', 'domestic_ship_rmb', 'intl_ship_egp', 'customs_egp', 'sell_price_egp', 'qty']);
+      for (const [k, v] of Object.entries(b)) {
+        if (!allowed.has(k)) continue;
+        run(`UPDATE items SET ${k}=?, updated_at=? WHERE id=?`, numeric.has(k) ? num(v) : (v === '' ? null : String(v)), now(), id);
+        if (k === 'tracking_no' && v) run('UPDATE items SET tracking_updated_at=? WHERE id=?', now(), id);
+      }
+      if (b.supplier && (role === 'agent' || role === 'owner')) {
+        const s = b.supplier;
+        const info = run('INSERT INTO suppliers(name,platform,link,contact,created_at) VALUES(?,?,?,?,?)', s.name || '', s.platform || '', s.link || '', s.contact || '', now());
+        run('UPDATE items SET supplier_id=? WHERE id=?', Number(info.lastInsertRowid), id);
+        if (s.link) run('INSERT INTO proofs(item_id,type,value,by_role,created_at) VALUES(?,?,?,?,?)', id, 'store_link', s.link, role, now());
+      }
+      return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id)));
+    }
+  }
+  if ((r = /^\/api\/items\/(\d+)\/proofs$/.exec(p)) && m === 'POST') {
+    const id = Number(r[1]);
+    const b = await json(req);
+    const types = ['store_link', 'payment', 'supplier_card', 'warehouse_photo', 'qc_media', 'chat_screenshot', 'tracking'];
+    if (!types.includes(b.type)) return send(res, 400, { error: 'bad_type' });
+    const pi = run('INSERT INTO proofs(item_id,type,value,file,by_role,created_at) VALUES(?,?,?,?,?,?)', id, b.type, b.value || null, b.file || null, role, now());
+    const it = q1('SELECT * FROM items WHERE id=?', id);
+    sysMsg(`#${id}: ${role === 'agent' ? 'agent' : 'Dr. Mahmoud'} uploaded ${LABEL_EN[b.type] || b.type}.`, id, `#${id}: ${role === 'agent' ? 'الوكيل' : 'د. محمود'} رفع ${LABEL_AR[b.type] || b.type}`);
+    if (role === 'agent') notify('owner', `#${id} ${it.title}: الوكيل رفع ${LABEL_AR[b.type] || b.type}`, id);
+    aiOnProof(id, Number(pi.lastInsertRowid));
+    return send(res, 200, itemView(it));
+  }
+  if ((r = /^\/api\/items\/(\d+)\/status$/.exec(p)) && m === 'POST') {
+    const id = Number(r[1]);
+    const { to } = await json(req);
+    const item = q1('SELECT * FROM items WHERE id=?', id);
+    if (!item || !FLOW.includes(to)) return send(res, 400, { error: 'bad_status' });
+    if (OWNER_ONLY.has(to) && role !== 'owner') return send(res, 403, { error: 'owner_only' });
+    if (FLOW.indexOf(to) !== FLOW.indexOf(item.status) + 1) return send(res, 409, { error: 'not_next_step' });
+    const need = gate(item, to, proofsOf(id));
+    if (need.length) return send(res, 409, { error: 'missing', missing: need });
+    run(`UPDATE items SET status=?, updated_at=?${STAMP[to] ? `, ${STAMP[to]}=?` : ''} WHERE id=?`, ...(STAMP[to] ? [to, now(), now(), id] : [to, now(), id]));
+    if (to === 'bought' && item.unit_price_rmb != null) {
+      const goods = item.unit_price_rmb * (item.qty || 1);
+      run('INSERT INTO ledger(kind,item_id,amount_rmb,note,by_role,created_at) VALUES(?,?,?,?,?,?)', 'expense', id, goods, 'purchase', role, now());
+    }
+    sysMsg(`#${id} ${item.title}: status → ${to}`, id, `#${id} ${item.title}: ${STATUS_AR[to]}`);
+    if (role === 'agent') notify('owner', `#${id} ${item.title}: ${STATUS_AR[to]}`, id);
+    return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id)));
+  }
+
+  if (p === '/api/suppliers' && m === 'GET') {
+    const sups = q('SELECT * FROM suppliers ORDER BY id DESC');
+    return send(res, 200, sups.map(s => {
+      const its = q('SELECT * FROM items WHERE supplier_id=?', s.id);
+      const rated = its.filter(i => i.rating);
+      const score = rated.length ? rated.reduce((a, i) => a + ({ good: 10, ok: 6, bad: 2 }[i.rating] || 5), 0) / rated.length : null;
+      const domesticDays = its.filter(i => i.domestic_at && i.warehouse_at).map(i => (Date.parse(i.warehouse_at) - Date.parse(i.domestic_at)) / 86400000);
+      const avgDays = domesticDays.length ? domesticDays.reduce((a, b) => a + b, 0) / domesticDays.length : null;
+      return { ...s, orders: its.length, bad: its.filter(i => i.rating === 'bad').length, score, avg_domestic_days: avgDays, warn: (score != null && score < 6) || its.filter(i => i.rating === 'bad').length >= 2 };
+    }));
+  }
+
+  if (p === '/api/ledger' && m === 'GET') {
+    const rows = q('SELECT l.*, i.title FROM ledger l LEFT JOIN items i ON i.id=l.item_id ORDER BY l.id DESC');
+    const c = Number(getSetting('commission', '0.05'));
+    const sent = rows.filter(x => x.kind === 'transfer_in').reduce((a, x) => a + x.amount_rmb, 0);
+    const spent = rows.filter(x => x.kind === 'expense').reduce((a, x) => a + x.amount_rmb, 0);
+    const commission = spent * c;
+    const unproven = q("SELECT i.id, i.title FROM items i WHERE i.status!='requested' AND NOT EXISTS (SELECT 1 FROM proofs p WHERE p.item_id=i.id AND p.type='payment')");
+    return send(res, 200, { rows, sent, spent, commission, balance: sent - spent - commission, unproven });
+  }
+  if (p === '/api/ledger' && m === 'POST') {
+    const b = await json(req);
+    const kind = role === 'owner' && b.kind === 'transfer_in' ? 'transfer_in' : 'expense';
+    run('INSERT INTO ledger(kind,item_id,amount_rmb,note,file,by_role,created_at) VALUES(?,?,?,?,?,?,?)', kind, b.item_id || null, Number(b.amount_rmb) || 0, b.note || '', b.file || null, role, now());
+    if (kind === 'expense' && b.item_id && b.note === 'domestic shipping') run('UPDATE items SET domestic_ship_rmb=COALESCE(domestic_ship_rmb,0)+? WHERE id=?', Number(b.amount_rmb) || 0, b.item_id);
+    return send(res, 200, { ok: true });
+  }
+
+  if (p === '/api/notifications' && m === 'GET') return send(res, 200, q('SELECT * FROM notifications WHERE role=? ORDER BY id DESC LIMIT 100', role));
+  if (p === '/api/notifications/read' && m === 'POST') { run('UPDATE notifications SET read=1 WHERE role=?', role); return send(res, 200, {}); }
+
+  if (p === '/api/report' && m === 'GET') {
+    const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
+    const items = q('SELECT * FROM items');
+    const spentWeek = q1("SELECT COALESCE(SUM(amount_rmb),0) s FROM ledger WHERE kind='expense' AND created_at>=?", weekAgo).s;
+    const attention = items.map(itemView).filter(i => i.missing.length && !['arrived', 'rated'].includes(i.status)).map(i => ({ id: i.id, title: i.title, missing: i.missing, status: i.status }));
+    const ready = items.filter(i => i.status === 'qc_ok').map(i => ({ id: i.id, title: i.title }));
+    const soon = items.filter(i => ['bought', 'domestic', 'warehouse', 'photos'].includes(i.status)).map(i => ({ id: i.id, title: i.title, status: i.status }));
+    return send(res, 200, {
+      new_this_week: items.filter(i => i.created_at >= weekAgo).length,
+      to_warehouse_this_week: items.filter(i => i.warehouse_at && i.warehouse_at >= weekAgo).length,
+      spent_week_rmb: spentWeek, commission_week_rmb: spentWeek * Number(getSetting('commission', '0.05')),
+      counts: Object.fromEntries(FLOW.map(s => [s, items.filter(i => i.status === s).length])),
+      attention, consolidation: ready.length >= 2 || (ready.length >= 1 && soon.length) ? { ready, soon } : null
+    });
+  }
+
+  if (p === '/api/settings' && m === 'POST' && role === 'owner') {
+    const b = await json(req);
+    if (b.egp_per_rmb != null) setSetting('egp_per_rmb', Number(b.egp_per_rmb));
+    if (b.commission != null) setSetting('commission', Number(b.commission));
+    return send(res, 200, { ok: true });
+  }
+  if (p === '/api/reminders/run' && m === 'POST' && role === 'owner') return send(res, 200, runReminders());
+
+  return send(res, 404, { error: 'no_route' });
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, 'http://x');
+    if (url.pathname.startsWith('/api/')) return await api(req, res, url, userFrom(req));
+    if (url.pathname.startsWith('/files/')) {
+      if (!userFrom(req)) { res.writeHead(401); return res.end(); }
+      const rel = path.normalize(decodeURIComponent(url.pathname.slice(7)));
+      if (rel.startsWith('..') || path.isAbsolute(rel)) { res.writeHead(400); return res.end(); }
+      return serveFile(res, path.join(UPLOAD_DIR, rel), 'private, max-age=31536000, immutable');
+    }
+    let rel = path.normalize(decodeURIComponent(url.pathname)).replace(/^[/\\]+/, '');
+    if (!rel || rel.startsWith('..')) rel = 'index.html';
+    const file = path.join(PUBLIC_DIR, rel);
+    if (!fs.existsSync(file)) return serveFile(res, path.join(PUBLIC_DIR, 'index.html'));
+    return serveFile(res, file);
+  } catch (e) {
+    console.error(e);
+    send(res, e.code === 413 ? 413 : 500, { error: e.code === 413 ? 'too_large' : 'server_error' });
+  }
+});
+
+if (require.main === module) server.listen(PORT, () => console.log(`App on http://localhost:${PORT}`));
+module.exports = { server, runReminders, db };
