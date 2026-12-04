@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# One-time install of the China purchase tracker on an Ubuntu/Debian VPS (e.g. Hostinger).
+# One-time install of the China purchase tracker on a Linux VPS.
+# Works on Ubuntu/Debian (apt) and OpenCloudOS/CentOS/RHEL/Rocky (dnf/yum).
 # Run as root from the app folder:  sudo bash deploy/install.sh app.example.com
 # The domain must already point (A record) to this server's IP.
 set -euo pipefail
@@ -8,29 +9,55 @@ DOMAIN="${1:?usage: install.sh <domain>}"
 APP_DIR=/opt/china-tracker
 DATA_DIR=/var/lib/china-tracker
 SRC_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+CADDY_VERSION=2.8.4
+# sudo on RHEL-family systems leaves /usr/local/bin out of PATH
+export PATH=/usr/local/bin:/usr/local/sbin:$PATH
+[ "$(id -u)" = 0 ] || { echo "Run with sudo"; exit 1; }
 
-# If another web server (nginx/apache/an existing site) already uses port 80/443, do NOT install Caddy.
+case "$(uname -m)" in
+  x86_64) NODE_ARCH=x64; GO_ARCH=amd64 ;;
+  aarch64|arm64) NODE_ARCH=arm64; GO_ARCH=arm64 ;;
+  *) echo "Unsupported CPU: $(uname -m)"; exit 1 ;;
+esac
+
+if command -v apt-get >/dev/null; then PM="apt-get"; elif command -v dnf >/dev/null; then PM="dnf"; else PM="yum"; fi
+pm_install() { if [ "$PM" = apt-get ]; then apt-get update -y && apt-get install -y "$@"; else $PM install -y "$@"; fi; }
+
+echo "==> Basic tools"
+pm_install curl tar gzip ca-certificates iproute2 2>/dev/null || pm_install curl tar gzip ca-certificates iproute
+
+# ---- swap: small servers (1 GB RAM) need it for npm and the app ----
+if [ "$(swapon --show --noheadings | wc -l)" = 0 ]; then
+  echo "==> Adding 2 GB swap"
+  (fallocate -l 2G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048) 2>/dev/null
+  chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+  grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
+
+# ---- Node.js 22 (official binary, checksum-verified; same on every distro) ----
+if ! command -v node >/dev/null || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 22 ]; then
+  echo "==> Installing Node.js 22"
+  BASE=https://nodejs.org/dist/latest-v22.x
+  LINE=$(curl -fsSL "$BASE/SHASUMS256.txt" | grep " node-v22\.[0-9.]*-linux-$NODE_ARCH\.tar\.gz$")
+  SUM=${LINE%% *}; FILE=${LINE##* }
+  TMP=$(mktemp -d); curl -fsSL "$BASE/$FILE" -o "$TMP/$FILE"
+  echo "$SUM  $TMP/$FILE" | sha256sum -c -
+  tar -xzf "$TMP/$FILE" -C /usr/local --strip-components=1
+  rm -rf "$TMP"
+fi
+NODE_BIN=$(command -v node)
+
+# ---- Is another web server already on 80/443? Then don't install Caddy ----
 USE_CADDY=1
 if ss -ltnp 2>/dev/null | grep -E ':(80|443)\s' | grep -vq caddy; then
   USE_CADDY=0
   echo "!! Port 80/443 is already used by another web server. Caddy will NOT be installed."
   echo "!! The app will run on 127.0.0.1:8080; add the reverse-proxy snippet from DEPLOY.md to your existing server."
 fi
-echo "==> Installing Node.js 22"
-apt-get update -y
-apt-get install -y curl ca-certificates gnupg debian-keyring debian-archive-keyring apt-transport-https
-if ! command -v node >/dev/null || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 22 ]; then
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-  apt-get install -y nodejs
-fi
-if [ "$USE_CADDY" = 1 ] && ! command -v caddy >/dev/null; then
-  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
-  apt-get update -y && apt-get install -y caddy
-fi
 
 echo "==> Copying app to $APP_DIR"
-id -u tracker >/dev/null 2>&1 || useradd --system --home "$DATA_DIR" --shell /usr/sbin/nologin tracker
+NOLOGIN=$(command -v nologin || echo /sbin/nologin)
+id -u tracker >/dev/null 2>&1 || useradd --system --home-dir "$DATA_DIR" --shell "$NOLOGIN" tracker
 mkdir -p "$APP_DIR" "$DATA_DIR"
 cp -r "$SRC_DIR/server.js" "$SRC_DIR/ai.js" "$SRC_DIR/package.json" "$SRC_DIR/package-lock.json" "$SRC_DIR/public" "$APP_DIR/"
 (cd "$APP_DIR" && npm ci --omit=dev --no-audit --no-fund)
@@ -53,7 +80,7 @@ EOF
   chmod 600 "$ENV_FILE"
 fi
 
-echo "==> Creating service"
+echo "==> Creating app service"
 cat > /etc/systemd/system/china-tracker.service <<EOF
 [Unit]
 Description=China purchase tracker
@@ -62,7 +89,7 @@ After=network.target
 [Service]
 EnvironmentFile=$ENV_FILE
 WorkingDirectory=$APP_DIR
-ExecStart=/usr/bin/node --no-warnings $APP_DIR/server.js
+ExecStart=$NODE_BIN --no-warnings $APP_DIR/server.js
 User=tracker
 Restart=always
 
@@ -74,24 +101,83 @@ systemctl enable --now china-tracker
 systemctl restart china-tracker
 
 if [ "$USE_CADDY" = 1 ]; then
-echo "==> HTTPS with Caddy for $DOMAIN"
-cat > /etc/caddy/Caddyfile <<EOF
+  echo "==> HTTPS with Caddy for $DOMAIN"
+  if ! command -v caddy >/dev/null; then
+    TMP=$(mktemp -d)
+    curl -fsSL "https://github.com/caddyserver/caddy/releases/download/v$CADDY_VERSION/caddy_${CADDY_VERSION}_linux_$GO_ARCH.tar.gz" | tar -xz -C "$TMP" caddy
+    install -m 755 "$TMP/caddy" /usr/local/bin/caddy && rm -rf "$TMP"
+  fi
+  id -u caddy >/dev/null 2>&1 || useradd --system --home-dir /var/lib/caddy --create-home --shell "$NOLOGIN" caddy
+  mkdir -p /etc/caddy
+  cat > /etc/caddy/Caddyfile <<EOF
 $DOMAIN {
   encode gzip
-  request_body { max_size 30MB }
+  request_body {
+    max_size 30MB
+  }
   reverse_proxy 127.0.0.1:8080
 }
 EOF
-systemctl reload caddy || systemctl restart caddy
+  cat > /etc/systemd/system/caddy.service <<EOF
+[Unit]
+Description=Caddy web server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=caddy
+Group=caddy
+ExecStart=$(command -v caddy) run --environ --config /etc/caddy/Caddyfile
+ExecReload=$(command -v caddy) reload --config /etc/caddy/Caddyfile --force
+Environment=XDG_DATA_HOME=/var/lib/caddy XDG_CONFIG_HOME=/var/lib/caddy
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now caddy
+  systemctl restart caddy
+  # Open the OS firewall too, if one is running (the cloud console firewall is separate)
+  if command -v firewall-cmd >/dev/null && systemctl is-active --quiet firewalld; then
+    firewall-cmd --permanent --add-service=http --add-service=https && firewall-cmd --reload
+  elif command -v ufw >/dev/null && ufw status | grep -q active; then
+    ufw allow 80/tcp && ufw allow 443/tcp
+  fi
 fi
 
 echo "==> Daily backup of the data folder (kept 14 days)"
-cat > /etc/cron.daily/china-tracker-backup <<EOF
+cat > /usr/local/bin/china-tracker-backup <<EOF
 #!/bin/sh
 mkdir -p /var/backups/china-tracker
 tar -czf /var/backups/china-tracker/data-\$(date +%F).tgz -C $DATA_DIR .
 find /var/backups/china-tracker -name 'data-*.tgz' -mtime +14 -delete
 EOF
-chmod +x /etc/cron.daily/china-tracker-backup
+chmod +x /usr/local/bin/china-tracker-backup
+cat > /etc/systemd/system/china-tracker-backup.service <<EOF
+[Unit]
+Description=Back up the China tracker data
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/china-tracker-backup
+EOF
+cat > /etc/systemd/system/china-tracker-backup.timer <<EOF
+[Unit]
+Description=Daily backup of the China tracker data
+[Timer]
+OnCalendar=daily
+Persistent=true
+[Install]
+WantedBy=timers.target
+EOF
+systemctl daemon-reload
+systemctl enable --now china-tracker-backup.timer
 
-echo "Done. Open https://$DOMAIN"
+sleep 2
+if curl -s http://127.0.0.1:8080/api/me | grep -q login; then
+  echo "✅ App is running."
+else
+  echo "⚠️ App did not answer yet. Check: journalctl -u china-tracker -n 50"
+fi
+echo "Done. Open https://$DOMAIN (the HTTPS certificate can take a minute the first time)."

@@ -27,7 +27,7 @@
 
 ## Running it (for whoever deploys)
 
-Requirements: Node.js 22.13 or newer. No other dependencies (uses built-in `node:sqlite`).
+
 
 ```bash
 OWNER_PIN=xxxx AGENT_PIN=yyyy PORT=8080 npm start
