@@ -34,11 +34,13 @@ CREATE TABLE IF NOT EXISTS proofs(id INTEGER PRIMARY KEY, item_id INTEGER, type 
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, by_role TEXT, kind TEXT, body TEXT, body_ar TEXT, file TEXT, item_id INTEGER, created_at TEXT);
 CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, kind TEXT, item_id INTEGER, amount_rmb REAL, note TEXT, file TEXT, by_role TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS ai_checks(id INTEGER PRIMARY KEY, item_id INTEGER, proof_id INTEGER, kind TEXT, result TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS quotes(id INTEGER PRIMARY KEY, item_id INTEGER, supplier_name TEXT, platform TEXT, link TEXT, specs TEXT, specs_ar TEXT,
+  unit_price_rmb REAL, moq INTEGER, domestic_ship_rmb REAL, lead_days INTEGER, file TEXT, note TEXT, status TEXT DEFAULT 'offered', decision_note TEXT, by_role TEXT, created_at TEXT, decided_at TEXT);
 CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY, role TEXT, item_id INTEGER, text TEXT, read INTEGER DEFAULT 0, created_at TEXT);
 `);
 
 // Columns added after the first release
-for (const [t, c] of [['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT']]) {
+for (const [t, c] of [['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT']]) {
   try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${c}`); } catch { /* already there */ }
 }
 const now = () => new Date().toISOString();
@@ -73,11 +75,13 @@ const DIRECT = ['wechat_pay', 'alipay_direct', 'bank_direct'];
 
 function proofsOf(id) { return q('SELECT * FROM proofs WHERE item_id=? ORDER BY id', id); }
 function has(proofs, type) { return proofs.some(p => p.type === type); }
+function quotesOf(id) { return q('SELECT * FROM quotes WHERE item_id=? ORDER BY id', id); }
 
 // What is still required from the agent for an item, given its status.
 function missing(item, proofs = proofsOf(item.id)) {
   const m = [];
   const at = FLOW.indexOf(item.status);
+  if (item.status === 'requested' && item.quote_requested_at && !quotesOf(item.id).length) m.push('quote');
   if (at >= 1) {
     if (!item.supplier_id) m.push('supplier');
     if (!has(proofs, 'store_link')) m.push('store_link');
@@ -95,6 +99,7 @@ function missing(item, proofs = proofsOf(item.id)) {
 function gate(item, to, proofs) {
   const need = [];
   if (to === 'bought') {
+    if (!quotesOf(item.id).some(x => x.status === 'approved')) need.push('approved_quote');
     if (!item.supplier_id) need.push('supplier');
     if (!has(proofs, 'store_link')) need.push('store_link');
     if (!has(proofs, 'payment')) need.push('payment');
@@ -126,7 +131,7 @@ function itemView(item) {
   const proofs = proofsOf(item.id);
   const supplier = item.supplier_id ? q1('SELECT * FROM suppliers WHERE id=?', item.supplier_id) : null;
   const checks = q('SELECT * FROM ai_checks WHERE item_id=? ORDER BY id DESC', item.id).map(c => ({ ...c, result: JSON.parse(c.result) }));
-  return { ...item, proofs, supplier, missing: missing(item, proofs), costs: costs(item), ai_checks: checks };
+  return { ...item, proofs, supplier, missing: missing(item, proofs), costs: costs(item), ai_checks: checks, quotes: quotesOf(item.id) };
 }
 
 function sysMsg(body, item_id = null, body_ar = null) {
@@ -137,8 +142,8 @@ function notify(role, text, item_id = null) {
 }
 
 // ---------- daily reminders ----------
-const LABEL_EN = { supplier: 'supplier details', store_link: 'supplier store link', payment: 'order page or payment receipt', supplier_card: "supplier's shop page / business card (direct transfer)", price: 'unit price', tracking_no: 'domestic tracking number', warehouse_photo: 'warehouse photos', qc_media: 'photos/video from all sides before shipping' };
-const LABEL_AR = { supplier: 'بيانات المورد', store_link: 'لينك محل المورد', payment: 'إيصال الدفع', supplier_card: 'كارت المورد', price: 'السعر', tracking_no: 'رقم الشحنة المحلية', warehouse_photo: 'صور المخزن', qc_media: 'صور/فيديو فحص الجودة' };
+const LABEL_EN = { quote: 'specifications and price offer', approved_quote: "Dr. Mahmoud's approval of an offer", supplier: 'supplier details', store_link: 'supplier store link', payment: 'order page or payment receipt', supplier_card: "supplier's shop page / business card (direct transfer)", price: 'unit price', tracking_no: 'domestic tracking number', warehouse_photo: 'warehouse photos', qc_media: 'photos/video from all sides before shipping' };
+const LABEL_AR = { quote: 'المواصفات وعرض السعر', approved_quote: 'موافقتك على عرض', supplier: 'بيانات المورد', store_link: 'لينك محل المورد', payment: 'إيصال الدفع', supplier_card: 'كارت المورد', price: 'السعر', tracking_no: 'رقم الشحنة المحلية', warehouse_photo: 'صور المخزن', qc_media: 'صور/فيديو فحص الجودة' };
 const STATUS_AR = { requested: 'لم يُشترَ', bought: 'اشتُري', domestic: 'بدأ الشحن المحلي', warehouse: 'وصل المخزن', photos: 'الصور مرفوعة', qc_ok: 'الجودة سليمة', shipped: 'شُحن دولياً', arrived: 'وصل لك', rated: 'تم التقييم' };
 const daysSince = (iso) => iso ? Math.floor((Date.now() - Date.parse(iso)) / 86400000) : 0;
 
@@ -147,7 +152,9 @@ function runReminders() {
   const agentLines = [], ownerLines = [];
   for (const it of items) {
     const miss = missing(it);
-    if (it.status === 'requested' && daysSince(it.created_at) >= 1) {
+    const waiting = it.status === 'requested' ? quotesOf(it.id).filter(x => x.status === 'offered').length : 0;
+    if (waiting) ownerLines.push(`#${it.id} ${it.title}: ${waiting} عرض سعر مستني موافقتك`);
+    if (it.status === 'requested' && daysSince(it.created_at) >= 1 && !waiting) {
       agentLines.push(`#${it.id} ${it.title}: new request waiting ${daysSince(it.created_at)} day(s). Please reply with an offer.`);
       ownerLines.push(`#${it.id} ${it.title}: لم يُشترَ بعد (${daysSince(it.created_at)} يوم)`);
     }
@@ -357,6 +364,68 @@ async function api(req, res, url, user) {
     sysMsg(`#${id} ${item.title}: status → ${to}`, id, `#${id} ${item.title}: ${STATUS_AR[to]}`);
     if (role === 'agent') notify('owner', `#${id} ${item.title}: ${STATUS_AR[to]}`, id);
     return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id)));
+  }
+
+  if ((r = /^\/api\/items\/(\d+)\/quote-request$/.exec(p)) && m === 'POST' && role === 'owner') {
+    const id = Number(r[1]);
+    const item = q1('SELECT * FROM items WHERE id=?', id);
+    if (!item) return send(res, 404, { error: 'not_found' });
+    const text = String((await json(req)).request || '').slice(0, 2000).trim();
+    run('UPDATE items SET spec_request=?, spec_request_en=NULL, quote_requested_at=?, updated_at=? WHERE id=?', text || null, now(), now(), id);
+    if (text) bg('request-translate', async () => { const t = await ai.translate(text); if (t) run('UPDATE items SET spec_request_en=? WHERE id=?', t.english, id); });
+    if (text) {
+      const mi = run('INSERT INTO messages(by_role,kind,body,item_id,created_at) VALUES(?,?,?,?,?)', role, 'text', text, id, now());
+      aiOnMessage(Number(mi.lastInsertRowid), role, text);
+    }
+    sysMsg(`#${id} ${item.title}: Dr. Mahmoud asks for specifications and a price quote${text ? ' (see his message above)' : ''}. Open the item and press "Add offer". You can add more than one offer.`, id,
+      `#${id} ${item.title}: طلبت من الوكيل المواصفات وعرض السعر.`);
+    notify('agent', `#${id}: specifications and price quote requested`, id);
+    return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id)));
+  }
+  if ((r = /^\/api\/items\/(\d+)\/quotes$/.exec(p)) && m === 'POST') {
+    const id = Number(r[1]);
+    const item = q1('SELECT * FROM items WHERE id=?', id);
+    if (!item) return send(res, 404, { error: 'not_found' });
+    const b = await json(req);
+    if (num(b.unit_price_rmb) == null || !String(b.specs || '').trim()) return send(res, 400, { error: 'missing', missing: ['specs', 'price'] });
+    const qi = run('INSERT INTO quotes(item_id,supplier_name,platform,link,specs,unit_price_rmb,moq,domestic_ship_rmb,lead_days,file,note,by_role,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      id, String(b.supplier_name || '').slice(0, 200), String(b.platform || '').slice(0, 40), String(b.link || '').slice(0, 1000), String(b.specs).slice(0, 4000),
+      num(b.unit_price_rmb), num(b.moq), num(b.domestic_ship_rmb), num(b.lead_days), b.file || null, String(b.note || '').slice(0, 1000), role, now());
+    const qid = Number(qi.lastInsertRowid);
+    const n = quotesOf(id).length;
+    sysMsg(`#${id} ${item.title}: offer ${n} added (¥${b.unit_price_rmb}). Waiting for Dr. Mahmoud's approval.`, id, `#${id} ${item.title}: وصل عرض سعر رقم ${n} (¥${b.unit_price_rmb}). افتح المنتج ووافق أو ارفض.`);
+    if (role === 'agent') notify('owner', `#${id} ${item.title}: عرض سعر جديد ¥${b.unit_price_rmb}`, id);
+    bg('quote-translate', async () => {
+      const t = await ai.translate(String(b.specs) + (b.note ? '\n' + b.note : ''));
+      if (t) run('UPDATE quotes SET specs_ar=? WHERE id=?', t.arabic, qid);
+    });
+    return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id)));
+  }
+  if ((r = /^\/api\/quotes\/(\d+)\/decide$/.exec(p)) && m === 'POST' && role === 'owner') {
+    const quote = q1('SELECT * FROM quotes WHERE id=?', Number(r[1]));
+    if (!quote) return send(res, 404, { error: 'not_found' });
+    const item = q1('SELECT * FROM items WHERE id=?', quote.item_id);
+    const { action, note } = await json(req);
+    const n = quotesOf(item.id).findIndex(x => x.id === quote.id) + 1;
+    if (action === 'approve') {
+      if (item.status !== 'requested') return send(res, 409, { error: 'already_bought' });
+      run("UPDATE quotes SET status='not_chosen', decided_at=? WHERE item_id=? AND status IN ('offered','approved') AND id!=?", now(), item.id, quote.id);
+      run("UPDATE quotes SET status='approved', decision_note=?, decided_at=? WHERE id=?", note || null, now(), quote.id);
+      let supplierId = item.supplier_id;
+      if (quote.supplier_name || quote.link) {
+        const si = run('INSERT INTO suppliers(name,platform,link,contact,created_at) VALUES(?,?,?,?,?)', quote.supplier_name || '', quote.platform || '', quote.link || '', '', now());
+        supplierId = Number(si.lastInsertRowid);
+        if (quote.link) run('INSERT INTO proofs(item_id,type,value,by_role,created_at) VALUES(?,?,?,?,?)', item.id, 'store_link', quote.link, 'agent', now());
+      }
+      run('UPDATE items SET unit_price_rmb=?, domestic_ship_rmb=COALESCE(?, domestic_ship_rmb), supplier_id=?, updated_at=? WHERE id=?', quote.unit_price_rmb, quote.domestic_ship_rmb, supplierId, now(), item.id);
+      sysMsg(`#${item.id} ${item.title}: Dr. Mahmoud APPROVED offer ${n} (¥${quote.unit_price_rmb}). Please buy it and upload the payment receipt.${note ? ' Note: ' + note : ''}`, item.id, `#${item.id} ${item.title}: وافقت على العرض ${n} (¥${quote.unit_price_rmb}). الوكيل يشتري ويرفع إيصال الدفع.`);
+      notify('agent', `#${item.id}: offer ${n} approved. Please buy it.`, item.id);
+    } else if (action === 'reject') {
+      run("UPDATE quotes SET status='rejected', decision_note=?, decided_at=? WHERE id=?", note || null, now(), quote.id);
+      sysMsg(`#${item.id} ${item.title}: Dr. Mahmoud rejected offer ${n}.${note ? ' Reason: ' + note : ''} Please send another offer.`, item.id, `#${item.id} ${item.title}: رفضت العرض ${n}.`);
+      notify('agent', `#${item.id}: offer ${n} rejected`, item.id);
+    } else return send(res, 400, { error: 'bad_action' });
+    return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', item.id)));
   }
 
   if (p === '/api/suppliers' && m === 'GET') {

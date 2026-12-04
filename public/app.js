@@ -69,6 +69,7 @@ function shell(title, sub, body, extra) {
 async function render() {
   clearInterval(POLL); POLL = null;
   if (!ME) return renderLogin();
+  T = ME.role === 'owner' ? I18N.ar : I18N.en; // set before building the page body, not only in shell()
   const { page, id } = route();
   try {
     if (page === 'chat') return await renderChat();
@@ -226,12 +227,58 @@ async function renderItem(id) {
       h('div', {}, ME.role === 'owner' ? r.summary_ar : (c.kind === 'qc' ? (r.question_for_agent_en || 'Looks OK') : (r.flags.length ? 'Please clarify: ' + r.flags.join(', ').replace(/_/g, ' ') : 'OK'))));
   });
 
+  // Specs and price offers (before buying)
+  const quotesCard = (() => {
+    if (it.status !== 'requested' && !it.quotes.length) return null;
+    const owner = ME.role === 'owner';
+    const rate = ME.settings && ME.settings.egp_per_rmb;
+    const cr = c.commission_rate;
+    const reqBox = (() => {
+      if (!owner || it.status !== 'requested') return it.spec_request ? h('div', { class: 'notice' }, h('b', {}, T.specRequest + ':'), h('div', { style: 'white-space:pre-wrap' }, (!owner && it.spec_request_en) || it.spec_request)) : null;
+      const ta = h('textarea', { id: 'q-req', rows: 3, placeholder: T.specRequestHint }, it.spec_request || '');
+      return h('div', { style: 'display:flex;flex-direction:column;gap:8px' },
+        it.quote_requested_at ? h('div', { class: 'muted' }, T.quoteRequested + ' · ' + when(it.quote_requested_at)) : null,
+        h('label', { for: 'q-req' }, T.specRequest, ta),
+        ME.ai ? null : h('div', { class: 'muted' }, T.writeEnglish),
+        h('button', { class: 'btn primary', onclick: async () => { await api(`/api/items/${id}/quote-request`, { method: 'POST', body: { request: ta.value } }); refresh(); } }, it.quote_requested_at ? T.askAgain : T.askQuote));
+    })();
+    const list = it.quotes.map((x, k) => {
+      const total = x.unit_price_rmb * (it.qty || 1) + (x.domestic_ship_rmb || 0);
+      const com = total * cr;
+      const rows = [
+        [T.price1, fmt(x.unit_price_rmb, 2) + ' ¥'],
+        [T.commission + ' ' + fmt(cr * 100) + '%', fmt(com, 2) + ' ¥'],
+        x.domestic_ship_rmb != null ? [T.domShip, fmt(x.domestic_ship_rmb, 2) + ' ¥'] : null,
+        [T.totalFor + ' ' + (it.qty || 1), fmt(total + com, 2) + ' ¥' + (owner && rate ? ' ≈ ' + fmt((total + com) * rate) + ' ج.م' : '')],
+        x.moq != null ? [T.moq, fmt(x.moq)] : null,
+        x.lead_days != null ? [T.leadDays, fmt(x.lead_days)] : null,
+        x.supplier_name ? [T.supName, x.supplier_name + (x.platform ? ' · ' + x.platform : '')] : null
+      ].filter(Boolean);
+      const specs = owner && x.specs_ar ? x.specs_ar : x.specs;
+      const cls = x.status === 'approved' ? 'good' : x.status === 'offered' ? 'card' : 'card muted';
+      return h('div', { class: cls, style: 'display:flex;flex-direction:column;gap:6px;border:1px solid var(--line, #ddd);border-radius:12px;padding:10px' },
+        h('div', { class: 'row between' }, h('b', {}, T.offer + ' ' + (k + 1)), h('span', { class: 'badge', style: 'background:' + ({ offered: '#B45309', approved: '#0E7C66', rejected: '#9B2C1F' }[x.status] || '#6B7280') }, T.quoteStatus[x.status] || x.status)),
+        h('div', { style: 'white-space:pre-wrap' }, specs),
+        owner && x.specs_ar ? h('details', {}, h('summary', { class: 'muted' }, 'English'), h('div', { style: 'white-space:pre-wrap', dir: 'ltr' }, x.specs)) : null,
+        rows.map(([l, v]) => h('div', { class: 'row between' }, h('span', {}, l), h('b', {}, v))),
+        x.file ? (isImg(x.file) ? h('a', { href: fileUrl(x.file), target: '_blank' }, h('img', { src: fileUrl(x.file), style: 'width:100%;border-radius:10px', alt: '' })) : h('a', { href: fileUrl(x.file), target: '_blank' }, '📎 ' + T.attachment)) : null,
+        x.link ? h('a', { href: x.link, target: '_blank', rel: 'noopener' }, '🔗 ' + T.need.store_link) : null,
+        x.decision_note ? h('div', { class: 'muted' }, T.note + ': ' + x.decision_note) : null,
+        owner && x.status === 'offered' && it.status === 'requested' ? h('div', { class: 'row' },
+          h('button', { class: 'btn primary grow', onclick: async () => { await api(`/api/quotes/${x.id}/decide`, { method: 'POST', body: { action: 'approve' } }); refresh(); } }, T.approve),
+          h('button', { class: 'btn grow', onclick: () => { const ta = h('textarea', { id: 'q-why', rows: 2 }); const md = modal(h('b', {}, T.rejectWhy), ta, h('div', { class: 'row' }, h('button', { class: 'btn primary grow', onclick: async () => { await api(`/api/quotes/${x.id}/decide`, { method: 'POST', body: { action: 'reject', note: ta.value } }); md.remove(); refresh(); } }, T.reject), h('button', { class: 'btn grow', onclick: () => md.remove() }, T.cancel))); } }, T.reject)) : null);
+    });
+    const addBtn = it.status === 'requested' && (!owner || it.quotes.length) ? h('button', { class: 'btn' + (owner ? '' : ' primary'), onclick: () => quoteDialog(it, refresh) }, '+ ' + T.addOffer) : null;
+    return h('div', { class: 'card' }, h('b', {}, T.quotes), reqBox, list.length ? list : (it.quote_requested_at ? h('div', { class: 'muted' }, T.noOffers) : null), addBtn);
+  })();
+
   // QC compare
   const qc = it.proofs.filter(p => p.type === 'qc_media' || p.type === 'warehouse_photo');
 
   shell('#' + it.id + ' · ' + it.title, (it.qty || 1) + ' × · ' + T.status[it.status], [
     h('a', { href: '#/items' }, '‹ ' + T.back),
     missingCard,
+    quotesCard,
     h('div', { class: 'card steps' }, h('b', {}, T.steps), FLOW.map((s, i) => h('div', { class: 's' }, h('span', { class: 'dot ' + (i < at ? 'done' : i === at ? 'now' : '') }), h('span', { class: 'grow' }, T.status[s]), h('span', { class: 'muted' }, when(it[{ bought: 'bought_at', domestic: 'domestic_at', warehouse: 'warehouse_at', photos: 'photos_at', qc_ok: 'qc_at', shipped: 'shipped_at', arrived: 'arrived_at', rated: 'rated_at' }[s] || 'created_at'])))),
       canAdvance && nextS !== 'rated' ? h('button', { class: 'btn primary', onclick: advance }, T.next[nextS]) : null, err),
     h('div', { class: 'card' }, h('b', {}, T.supplier), supForm, h('label', { for: 'f-pm' }, T.paymentMethod, pm),
@@ -251,6 +298,35 @@ async function renderItem(id) {
   ]);
 }
 
+function quoteDialog(it, done) {
+  const f = (id, label, type = 'text', extra = {}) => { const i = h(type === 'textarea' ? 'textarea' : 'input', { id, type: type === 'textarea' ? null : type, step: 'any', ...extra }); return [i, h('label', { for: id }, label, i)]; };
+  const [specs, lSpecs] = f('o-specs', T.specs + ' *', 'textarea', { rows: 5, placeholder: T.specsHint });
+  const [price, lPrice] = f('o-price', T.unitPrice + ' *', 'number');
+  const [moq, lMoq] = f('o-moq', T.moq, 'number');
+  const [ship, lShip] = f('o-ship', T.domShip, 'number');
+  const [lead, lLead] = f('o-lead', T.leadDays, 'number');
+  const [sup, lSup] = f('o-sup', T.supName);
+  const pl = h('select', { id: 'o-pl' }, ['1688', 'Taobao', 'Alibaba', 'AliExpress', 'Pinduoduo', 'WeChat', 'Other'].map(x => h('option', {}, x)));
+  const [link, lLink] = f('o-link', T.need.store_link, 'url');
+  const [note, lNote] = f('o-note', T.note);
+  let file = null;
+  const fileLbl = h('span', { class: 'muted' });
+  const err = h('div', { class: 'err' });
+  const md = modal(h('b', {}, T.addOffer + ' · #' + it.id + ' ' + it.title),
+    it.spec_request ? h('div', { class: 'notice', style: 'white-space:pre-wrap' }, it.spec_request_en || it.spec_request) : null,
+    lSpecs, h('div', { class: 'grid2' }, lPrice, lMoq), h('div', { class: 'grid2' }, lShip, lLead),
+    h('div', { class: 'grid2' }, lSup, h('label', { for: 'o-pl' }, T.platform, pl)), lLink, lNote,
+    h('div', { class: 'row' }, h('button', { class: 'btn small', onclick: () => pickFile('image/*,application/pdf', async (fl) => { fileLbl.textContent = '…'; file = await upload(fl); fileLbl.textContent = '✓ ' + fl.name; }) }, '+ ' + T.photoOrPdf), fileLbl),
+    err,
+    h('div', { class: 'row' }, h('button', { class: 'btn primary grow', onclick: async () => {
+      if (!specs.value.trim() || !price.value) { err.textContent = T.specsPriceRequired; return; }
+      try {
+        await api(`/api/items/${it.id}/quotes`, { method: 'POST', body: { specs: specs.value, unit_price_rmb: price.value, moq: moq.value, domestic_ship_rmb: ship.value, lead_days: lead.value, supplier_name: sup.value, platform: pl.value, link: link.value, note: note.value, file } });
+        md.remove(); done();
+      } catch (e) { err.textContent = e.message; }
+    } }, T.sendOffer), h('button', { class: 'btn grow', onclick: () => md.remove() }, T.cancel)));
+}
+
 // ---------- agent tasks ----------
 async function renderTasks() {
   const items = await api('/api/items');
@@ -259,7 +335,7 @@ async function renderTasks() {
   shell(T.tabs.tasks, todo.length + ' items need action', [
     todo.length ? todo.map(i => h('a', { href: '#/items/' + i.id, class: 'card', style: 'text-decoration:none;color:inherit' },
       h('div', { class: 'row between' }, h('b', {}, '#' + i.id + ' ' + i.title), badge(i.status)),
-      i.status === 'requested' ? h('div', {}, 'New request: find the best offer, then mark as bought.') : null,
+      i.status === 'requested' ? h('div', {}, i.quotes.some(x => x.status === 'approved') ? 'Offer approved: buy it, then mark as bought.' : i.quote_requested_at ? 'Dr. Mahmoud asks for specifications and a price offer: open and press "Add offer".' + (i.spec_request ? '\n' + (i.spec_request_en || i.spec_request) : '') : 'New request: find the best offer and add it as an offer.') : null,
       i.missing.length ? h('div', { class: 'err' }, T.missingTitle + ': ' + i.missing.map(k => T.need[k]).join(', ')) : null)) : h('div', { class: 'good' }, 'All done. Thank you!'),
     h('div', { class: 'card' }, h('b', {}, T.notifications), notes.slice(0, 15).map(n => h('div', { class: 'muted', style: 'white-space:pre-wrap' }, when(n.created_at) + ' · ' + n.text)))
   ]);

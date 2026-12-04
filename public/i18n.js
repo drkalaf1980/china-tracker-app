@@ -9,7 +9,7 @@ window.I18N = {
     all: 'الكل', back: 'رجوع', open: 'فتح', save: 'حفظ', logout: 'خروج',
     status: { requested: 'لم يُشترَ', bought: 'اشتُري', domestic: 'شحن محلي', warehouse: 'في المخزن', photos: 'الصور وصلت', qc_ok: 'الجودة سليمة', shipped: 'شُحن دولياً', arrived: 'وصل لك', rated: 'تم التقييم' },
     next: { bought: 'تأكيد الشراء', domestic: 'بدأ الشحن المحلي', warehouse: 'وصل المخزن', photos: 'الصور مرفوعة', qc_ok: 'اعتماد الجودة', shipped: 'شُحن دولياً', arrived: 'وصلني', rated: 'حفظ التقييم' },
-    need: { supplier: 'بيانات المورد', store_link: 'لينك محل المورد', payment: 'إيصال الدفع / صفحة الطلب', supplier_card: 'كارت المورد (تحويل مباشر)', price: 'سعر القطعة', tracking_no: 'رقم الشحنة المحلية', warehouse_photo: 'صور المخزن', qc_media: 'صور/فيديو من كل الجهات', rating: 'تقييمك' },
+    need: { quote: 'المواصفات وعرض السعر', approved_quote: 'موافقتك على عرض سعر', supplier: 'بيانات المورد', store_link: 'لينك محل المورد', payment: 'إيصال الدفع / صفحة الطلب', supplier_card: 'كارت المورد (تحويل مباشر)', price: 'سعر القطعة', tracking_no: 'رقم الشحنة المحلية', warehouse_photo: 'صور المخزن', qc_media: 'صور/فيديو من كل الجهات', rating: 'تقييمك' },
     proofType: { store_link: 'لينك المحل', payment: 'إيصال الدفع', supplier_card: 'كارت المورد', warehouse_photo: 'صورة المخزن', qc_media: 'فحص الجودة', chat_screenshot: 'لقطة محادثة مع المورد', tracking: 'تتبع' },
     missingTitle: 'ناقص من الوكيل', proofs: 'الإثباتات', steps: 'المراحل', cost: 'التكلفة الكاملة', supplier: 'المورد',
     goods: 'سعر البضاعة', domestic: 'الشحن المحلي', commission: 'عمولة الوكيل', totalRmb: 'الإجمالي باليوان', intl: 'الشحن الدولي (ج.م)', customs: 'الجمارك (ج.م)', totalEgp: 'الإجمالي بالجنيه', unitEgp: 'تكلفة القطعة', sell: 'سعر البيع (ج.م)', margin: 'هامش الربح', rate: 'سعر اليوان بالجنيه',
@@ -19,7 +19,9 @@ window.I18N = {
     week: 'هذا الأسبوع', newItems: 'منتجات جديدة', toWarehouse: 'وصلت المخزن', weekSpent: 'مصروف الأسبوع', attention: 'محتاج انتباهك', consolidate: 'اقتراح تجميع شحنة', consolidateText: 'جاهز للشحن: {ready}. في الطريق للمخزن: {soon}. لو انتظرت وشحنتهم مع بعض توفر في الشحن الدولي.',
     notifications: 'التنبيهات', runReminders: 'تشغيل التذكير الآن', empty: 'لا يوجد شيء بعد', settings: 'الإعدادات',
     paymentMethod: 'طريقة الدفع', pm: { platform: 'من خلال المنصة (1688/Taobao)', alipay_direct: 'Alipay مباشر', wechat_pay: 'WeChat Pay مباشر', bank_direct: 'تحويل بنكي مباشر' },
-    supName: 'اسم المحل', platform: 'المنصة', contact: 'التواصل', upload: 'رفع', addLink: 'إضافة لينك', courier: 'شركة الشحن', trackingNo: 'رقم الشحنة', unitPrice: 'سعر القطعة (يوان)', domShip: 'الشحن المحلي (يوان)'
+    supName: 'اسم المحل', platform: 'المنصة', contact: 'التواصل', upload: 'رفع', addLink: 'إضافة لينك', courier: 'شركة الشحن', trackingNo: 'رقم الشحنة', unitPrice: 'سعر القطعة (يوان)', domShip: 'الشحن المحلي (يوان)',
+    quotes: 'المواصفات وعروض الأسعار', specRequest: 'محتاج تعرف إيه؟', specRequestHint: 'مثال: Voltage 220V, warranty, CE certificate, accessories, catalog', writeEnglish: 'اكتب بالإنجليزي لأن الوكيل بيقرا إنجليزي (الترجمة التلقائية هتشتغل لما المساعد الذكي يتفعّل).', askQuote: 'اطلب مواصفات وعرض سعر', askAgain: 'ابعت الطلب تاني', quoteRequested: 'اتطلب من الوكيل', noOffers: 'مستني عروض الوكيل', offer: 'عرض', price1: 'سعر القطعة', totalFor: 'الإجمالي لكمية', moq: 'أقل كمية', leadDays: 'مدة التجهيز (أيام)', approve: 'موافق، اشتريه', reject: 'رفض', rejectWhy: 'سبب الرفض (اختياري)', addOffer: 'إضافة عرض', attachment: 'مرفق', specs: 'المواصفات', specsHint: '', photoOrPdf: 'صورة أو كتالوج', specsPriceRequired: 'اكتب المواصفات والسعر', sendOffer: 'إرسال العرض',
+    quoteStatus: { offered: 'مستني موافقتك', approved: 'موافق عليه', rejected: 'مرفوض', not_chosen: 'لم يُختر' },
   },
   en: {
     dir: 'ltr', appName: 'China Purchase Tracker',
@@ -30,7 +32,7 @@ window.I18N = {
     all: 'All', back: 'Back', open: 'Open', save: 'Save', logout: 'Log out',
     status: { requested: 'Not bought', bought: 'Bought', domestic: 'Domestic shipping', warehouse: 'At warehouse', photos: 'Photos sent', qc_ok: 'QC passed', shipped: 'Shipped', arrived: 'Arrived', rated: 'Rated' },
     next: { bought: 'Mark as bought', domestic: 'Shipped to warehouse', warehouse: 'Received at warehouse', photos: 'Photos uploaded', qc_ok: 'Approve QC', shipped: 'Shipped internationally', arrived: 'Arrived', rated: 'Save rating' },
-    need: { supplier: 'Supplier details', store_link: 'Supplier store link', payment: 'Order page or payment receipt', supplier_card: "Supplier's shop page / card (direct transfer)", price: 'Unit price', tracking_no: 'Domestic tracking number', warehouse_photo: 'Warehouse photos', qc_media: 'Photos/video from all sides', rating: 'Rating' },
+    need: { quote: 'Specifications & price offer', approved_quote: "Dr. Mahmoud's approval of an offer", supplier: 'Supplier details', store_link: 'Supplier store link', payment: 'Order page or payment receipt', supplier_card: "Supplier's shop page / card (direct transfer)", price: 'Unit price', tracking_no: 'Domestic tracking number', warehouse_photo: 'Warehouse photos', qc_media: 'Photos/video from all sides', rating: 'Rating' },
     proofType: { store_link: 'Store link', payment: 'Payment receipt', supplier_card: 'Supplier card', warehouse_photo: 'Warehouse photo', qc_media: 'QC photo/video', chat_screenshot: 'Supplier chat screenshot', tracking: 'Tracking' },
     missingTitle: 'Please upload', proofs: 'Proofs', steps: 'Stages', cost: 'Cost', supplier: 'Supplier',
     goods: 'Goods', domestic: 'Domestic shipping', commission: 'Commission', totalRmb: 'Total (RMB)', intl: 'International (EGP)', customs: 'Customs (EGP)', totalEgp: 'Total (EGP)', unitEgp: 'Unit cost', sell: 'Sell price (EGP)', margin: 'Margin', rate: 'EGP per RMB',
@@ -40,6 +42,8 @@ window.I18N = {
     week: 'This week', newItems: 'New items', toWarehouse: 'At warehouse', weekSpent: 'Spent', attention: 'Needs attention', consolidate: 'Consolidation', consolidateText: 'Ready: {ready}. On the way: {soon}.',
     notifications: 'Notifications', runReminders: 'Run reminders now', empty: 'Nothing yet', settings: 'Settings',
     paymentMethod: 'Payment method', pm: { platform: 'Through platform (1688/Taobao)', alipay_direct: 'Alipay direct transfer', wechat_pay: 'WeChat Pay direct transfer', bank_direct: 'Bank direct transfer' },
-    supName: 'Store name', platform: 'Platform', contact: 'Contact', upload: 'Upload', addLink: 'Add link', courier: 'Courier', trackingNo: 'Tracking number', unitPrice: 'Unit price (RMB)', domShip: 'Domestic shipping (RMB)'
+    supName: 'Store name', platform: 'Platform', contact: 'Contact', upload: 'Upload', addLink: 'Add link', courier: 'Courier', trackingNo: 'Tracking number', unitPrice: 'Unit price (RMB)', domShip: 'Domestic shipping (RMB)',
+    quotes: 'Specifications & price offers', specRequest: 'Dr. Mahmoud asks for', specRequestHint: '', writeEnglish: '', askQuote: 'Ask for specs & quote', askAgain: 'Ask again', quoteRequested: 'Requested', noOffers: 'No offers yet. Press "Add offer".', offer: 'Offer', price1: 'Unit price', totalFor: 'Total for qty', moq: 'MOQ', leadDays: 'Lead time (days)', approve: 'Approve', reject: 'Reject', rejectWhy: 'Reason (optional)', addOffer: 'Add offer', attachment: 'Attachment', specs: 'Specifications', specsHint: 'Model, power, voltage, size, material, warranty, certificates (CE/FDA), accessories…', photoOrPdf: 'Photo or catalog (PDF)', specsPriceRequired: 'Please fill specifications and price', sendOffer: 'Send offer',
+    quoteStatus: { offered: 'Waiting for approval', approved: 'APPROVED: buy this', rejected: 'Rejected', not_chosen: 'Not chosen' },
   }
 };
