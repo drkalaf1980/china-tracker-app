@@ -21,7 +21,11 @@ case "$(uname -m)" in
 esac
 
 if command -v apt-get >/dev/null; then PM="apt-get"; elif command -v dnf >/dev/null; then PM="dnf"; else PM="yum"; fi
-pm_install() { if [ "$PM" = apt-get ]; then apt-get update -y && apt-get install -y "$@"; else $PM install -y "$@"; fi; }
+export DEBIAN_FRONTEND=noninteractive
+APT="apt-get -o DPkg::Lock::Timeout=600"
+pm_install() { if [ "$PM" = apt-get ]; then $APT update -y && $APT install -y "$@"; else $PM install -y "$@"; fi; }
+# Finish any package install that a previous, interrupted run left half done
+[ "$PM" = apt-get ] && dpkg --configure -a || true
 
 echo "==> Basic tools"
 pm_install curl tar gzip ca-certificates iproute2 2>/dev/null || pm_install curl tar gzip ca-certificates iproute
@@ -29,6 +33,7 @@ pm_install curl tar gzip ca-certificates iproute2 2>/dev/null || pm_install curl
 # ---- swap: small servers (1 GB RAM) need it for npm and the app ----
 if [ "$(swapon --show --noheadings | wc -l)" = 0 ]; then
   echo "==> Adding 2 GB swap"
+  rm -f /swapfile
   (fallocate -l 2G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048) 2>/dev/null
   chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
   grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
@@ -40,7 +45,7 @@ if ! command -v node >/dev/null || [ "$(node -p 'process.versions.node.split("."
   BASE=https://nodejs.org/dist/latest-v22.x
   LINE=$(curl -fsSL "$BASE/SHASUMS256.txt" | grep " node-v22\.[0-9.]*-linux-$NODE_ARCH\.tar\.gz$")
   SUM=${LINE%% *}; FILE=${LINE##* }
-  TMP=$(mktemp -d); curl -fsSL "$BASE/$FILE" -o "$TMP/$FILE"
+  TMP=$(mktemp -d); curl -fsSL --retry 3 "$BASE/$FILE" -o "$TMP/$FILE"
   echo "$SUM  $TMP/$FILE" | sha256sum -c -
   tar -xzf "$TMP/$FILE" -C /usr/local --strip-components=1
   rm -rf "$TMP"
@@ -65,6 +70,7 @@ chown -R tracker:tracker "$DATA_DIR"
 
 ENV_FILE=/etc/china-tracker.env
 if [ ! -f "$ENV_FILE" ]; then
+  [ -t 0 ] || { echo "No $ENV_FILE and no terminal to ask for PINs. Run deploy/bootstrap.sh instead."; exit 1; }
   read -rsp "Choose a PIN for Dr. Mahmoud: " OWNER_PIN; echo
   read -rsp "Choose a PIN for the agent: " AGENT_PIN; echo
   read -rsp "Anthropic API key for the AI assistant (leave empty to turn the assistant off): " ANTHROPIC_API_KEY; echo
