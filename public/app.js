@@ -176,8 +176,17 @@ function itemRow(i) {
   return h('a', { href: '#/items/' + i.id, class: 'card', style: 'flex-direction:row;align-items:center;text-decoration:none;color:inherit' },
     i.image ? h('img', { class: 'thumb', src: fileUrl(i.image), alt: '' }) : h('div', { class: 'thumb' }, '#' + i.id),
     h('div', { class: 'grow' }, h('div', { style: 'font-weight:600' }, '#' + i.id + ' · ' + i.title),
-      h('div', { class: i.missing.length ? 'err' : 'muted' }, i.missing.length ? T.missingTitle + ': ' + i.missing.map(k => T.need[k]).join('، ') : (i.supplier ? i.supplier.name : ''))),
+      h('div', { class: i.missing.length ? 'err' : 'muted' }, i.missing.length ? T.missingTitle + ': ' + i.missing.map(k => T.need[k]).join('، ') : (i.supplier ? i.supplier.name : '')),
+      i.status === 'requested' ? h('div', { class: 'quotehint' }, quoteHint(i)) : null),
     badge(i.status));
+}
+// One-line hint on the list so the offers flow is visible without opening the item
+function quoteHint(i) {
+  const waiting = i.quotes.filter(x => x.status === 'offered').length;
+  if (i.quotes.some(x => x.status === 'approved')) return '✓ ' + T.hintApproved;
+  if (waiting) return '● ' + waiting + ' ' + (ME.role === 'owner' ? T.hintWaitingOwner : T.hintWaitingAgent);
+  if (i.quote_requested_at) return ME.role === 'owner' ? T.hintRequested : '● ' + T.hintAddOffer;
+  return ME.role === 'owner' ? '‹ ' + T.askQuote : '● ' + T.hintAddOffer;
 }
 
 async function renderItem(id) {
