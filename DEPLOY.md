@@ -74,3 +74,8 @@ Replace the files in `/opt/china-tracker` (`server.js`, `ai.js`, `package*.json`
 
 ## Changing PINs
 Edit `/etc/china-tracker.env`, then run `systemctl restart china-tracker`.
+
+## Cloud firewall (important)
+The cloud provider's own firewall is separate from the server. Allow **TCP 80 and 443** there.
+On Tencent Cloud Lighthouse: open the server, go to **Firewall**, then **Add rule** for HTTP(80) and HTTPS(443). If 443 is missing, the browser shows ERR_CONNECTION_REFUSED even though Caddy got its certificate.
+Quick server check-and-fix: `curl -fsSL https://raw.githubusercontent.com/drkalaf1980/china-tracker-app/main/deploy/doctor.sh | sudo bash`

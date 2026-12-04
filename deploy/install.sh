@@ -187,3 +187,4 @@ else
   echo "⚠️ App did not answer yet. Check: journalctl -u china-tracker -n 50"
 fi
 echo "Done. Open https://$DOMAIN (the HTTPS certificate can take a minute the first time)."
+echo "If it does not open: allow TCP 80 AND 443 in your cloud console firewall (Tencent Lighthouse opens only 80 by default for some images)."
