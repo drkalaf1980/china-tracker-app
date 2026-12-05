@@ -38,6 +38,28 @@ const badge = (s) => h('span', { class: 'badge', style: `background:${STATUS_COL
 function pickFile(accept, cb) { const i = h('input', { type: 'file', accept, style: 'display:none', onchange: () => i.files[0] && cb(i.files[0]) }); document.body.append(i); i.click(); setTimeout(() => i.remove(), 60000); }
 function modal(...content) { const m = h('div', { class: 'modal', onclick: (e) => e.target === m && m.remove() }, h('div', { class: 'sheet' }, ...content)); document.body.append(m); return m; }
 
+// ---------- agents (Dr. Mahmoud can work with several) ----------
+const AGENTS = () => (ME.agents || []).filter(a => a.active);
+const MULTI = () => ME.role === 'owner' && AGENTS().length > 1;
+const agentNameOf = (id) => ((ME.agents || []).find(a => a.id === id) || {}).name || T.agent;
+function curAgent() {
+  const ids = AGENTS().map(a => a.id);
+  let v = null; try { v = Number(localStorage.getItem('agent')); } catch { /* private mode */ }
+  return ids.includes(v) ? v : ids[0];
+}
+function setAgent(id) { try { localStorage.setItem('agent', id); } catch { /* private mode */ } }
+function agentChips(cur, onPick) {
+  if (!MULTI()) return null;
+  return h('div', { class: 'chips' }, AGENTS().map(a => h('button', { class: 'chip' + (a.id === cur ? ' on' : ''), onclick: () => { setAgent(a.id); onPick(a.id); } }, '👤 ' + a.name)));
+}
+// Checkboxes to pick one or more agents; returns [element, () => selected ids]
+function agentPicker(checked, label) {
+  if (!MULTI()) return [null, () => checked.length ? checked : [curAgent()]];
+  const boxes = AGENTS().map(a => { const c = h('input', { type: 'checkbox', id: 'ap-' + a.id, value: a.id, checked: checked.includes(a.id), style: 'width:22px;min-height:22px' }); return [a, c]; });
+  const el = h('div', { class: 'agentpick' }, h('b', {}, label), boxes.map(([a, c]) => h('label', { for: 'ap-' + a.id, style: 'flex-direction:row;align-items:center;gap:8px' }, c, a.name)));
+  return [el, () => boxes.filter(([, c]) => c.checked).map(([a]) => a.id)];
+}
+
 // Show each person the message in their own language (translation is filled in by the assistant)
 const msgText = (m) => ME.role === 'owner' ? (m.body_ar || m.body) : (m.body_en || m.body);
 
@@ -68,6 +90,7 @@ function shell(title, sub, body, extra) {
 
 async function render() {
   clearInterval(POLL); POLL = null;
+  document.querySelectorAll('.modal').forEach(m => m.remove()); // a dialog left open must not cover the next page
   if (!ME) return renderLogin();
   T = ME.role === 'owner' ? I18N.ar : I18N.en; // set before building the page body, not only in shell()
   const { page, id } = route();
@@ -80,7 +103,10 @@ async function render() {
     if (page === 'ledger') return await renderLedger();
     if (page === 'report') return await renderReport();
     location.hash = '#/' + tabsFor()[0];
-  } catch (e) { console.error(e); }
+  } catch (e) {
+    if (e.status === 404 && page === 'items' && id) { location.hash = '#/items'; return; } // e.g. the order went to another agent
+    console.error(e);
+  }
 }
 
 // ---------- login ----------
@@ -104,20 +130,21 @@ function renderLogin() {
 
 // ---------- chat ----------
 async function renderChat() {
+  const ag = ME.role === 'owner' ? curAgent() : null;
   const list = h('div', { class: 'chat' });
   const shown = new Map();
   LAST_MSG = 0;
   const input = h('input', { placeholder: ME.ai ? T.typeMsgAi : T.typeMsg, 'aria-label': T.typeMsg, class: 'grow' });
-  const sendText = async () => { if (!input.value.trim()) return; await api('/api/messages', { method: 'POST', body: { body: input.value } }); input.value = ''; await poll(); };
+  const sendText = async () => { if (!input.value.trim()) return; await api('/api/messages', { method: 'POST', body: { body: input.value, agent_id: ag } }); input.value = ''; await poll(); };
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') sendText(); });
   const composer = h('div', { class: 'composer' },
-    h('button', { class: 'btn', 'aria-label': T.photo, onclick: () => pickFile('image/*', async (f) => { const file = await upload(f); await api('/api/messages', { method: 'POST', body: { file, body: '' } }); await poll(); }) }, '📷'),
-    ME.role === 'owner' ? h('button', { class: 'btn', onclick: newItemDialog }, '+ ' + T.newItem) : null,
+    h('button', { class: 'btn', 'aria-label': T.photo, onclick: () => pickFile('image/*', async (f) => { const file = await upload(f); await api('/api/messages', { method: 'POST', body: { file, body: '', agent_id: ag } }); await poll(); }) }, '📷'),
+    ME.role === 'owner' ? h('button', { class: 'btn', onclick: () => newItemDialog(ag) }, '+ ' + T.newItem) : null,
     input, h('button', { class: 'btn primary', onclick: sendText }, T.send));
-  shell(T.tabs.chat, ME.role === 'owner' ? T.agent + ' + ' + T.owner : 'Dr. Mahmoud', [list, h('div', { style: 'height:60px' })], composer);
+  shell(T.tabs.chat, ME.role === 'owner' ? agentNameOf(ag) + ' + ' + T.owner : 'Dr. Mahmoud', [agentChips(ag, () => render()), list, h('div', { style: 'height:60px' })], composer);
   async function poll() {
     // Re-read the last few messages too, so translations that arrive later replace the original text
-    const msgs = await api('/api/messages?after=' + Math.max(0, LAST_MSG - 15));
+    const msgs = await api('/api/messages?after=' + Math.max(0, LAST_MSG - 15) + (ag ? '&agent=' + ag : ''));
     let added = false;
     for (const m of msgs) {
       const sig = m.id + '|' + (m.body_ar || '') + '|' + (m.body_en || '');
@@ -126,7 +153,7 @@ async function renderChat() {
       if (!old) added = true;
       LAST_MSG = Math.max(LAST_MSG, m.id);
       const cls = m.by_role === 'system' ? 'system' : m.by_role === ME.role ? 'me' : 'them';
-      const who = m.by_role === 'system' ? '🤖' : m.by_role === 'owner' ? T.owner : T.agent;
+      const who = m.by_role === 'system' ? '🤖' : m.by_role === 'owner' ? T.owner : (ME.role === 'owner' ? agentNameOf(m.agent_id) : T.agent);
       const el = (h('div', { class: 'msg ' + cls },
         m.file ? (isImg(m.file) ? h('img', { src: fileUrl(m.file), alt: '' }) : h('a', { href: fileUrl(m.file), target: '_blank' }, '📎')) : null,
         msgText(m) ? h('div', {}, msgText(m)) : null,
@@ -142,16 +169,18 @@ async function renderChat() {
   POLL = setInterval(poll, 4000);
 }
 
-function newItemDialog() {
+function newItemDialog(ag) {
   let file = null;
+  const [pick, picked] = agentPicker([ag || curAgent()], T.sendTo);
   const title = h('input', { id: 'ni-title' }), qty = h('input', { id: 'ni-qty', type: 'number', min: '1', value: '1' }), link = h('input', { id: 'ni-link', type: 'url' });
   const prev = h('div', { class: 'thumb' }, T.photo);
   const m = modal(h('h2', { style: 'margin:0;font-size:17px' }, T.newItemTitle),
     h('button', { class: 'btn', onclick: () => pickFile('image/*', async (f) => { file = await upload(f); prev.replaceChildren(h('img', { src: fileUrl(file), class: 'thumb', alt: '' })); }) }, '📷 ' + T.photo), prev,
-    h('label', { for: 'ni-title' }, T.title, title), h('label', { for: 'ni-qty' }, T.qty, qty), h('label', { for: 'ni-link' }, T.link, link),
+    h('label', { for: 'ni-title' }, T.title, title), h('label', { for: 'ni-qty' }, T.qty, qty), h('label', { for: 'ni-link' }, T.link, link), pick,
     h('div', { class: 'row' }, h('button', { class: 'btn primary grow', onclick: async () => {
       if (!title.value.trim() && !file) return;
-      const r = await api('/api/messages', { method: 'POST', body: { new_item: true, title: title.value, body: title.value, qty: qty.value, link: link.value, file } });
+      const ids = picked(); if (!ids.length) return;
+      const r = await api('/api/messages', { method: 'POST', body: { new_item: true, title: title.value, body: title.value, qty: qty.value, link: link.value, file, agent_ids: ids, agent_id: ids[0] } });
       m.remove(); location.hash = '#/items/' + r.item_id;
     } }, T.create), h('button', { class: 'btn', onclick: () => m.remove() }, T.cancel)));
 }
@@ -177,7 +206,8 @@ function itemRow(i) {
     i.image ? h('img', { class: 'thumb', src: fileUrl(i.image), alt: '' }) : h('div', { class: 'thumb' }, '#' + i.id),
     h('div', { class: 'grow' }, h('div', { style: 'font-weight:600' }, '#' + i.id + ' · ' + i.title),
       h('div', { class: i.missing.length ? 'err' : 'muted' }, i.missing.length ? T.missingTitle + ': ' + i.missing.map(k => T.need[k]).join('، ') : (i.supplier ? i.supplier.name : '')),
-      i.status === 'requested' ? h('div', { class: 'quotehint' }, quoteHint(i)) : null),
+      i.status === 'requested' ? h('div', { class: 'quotehint' }, quoteHint(i)) : null,
+      MULTI() ? h('div', { class: 'muted' }, '👤 ' + (i.agent_name || (i.invited || []).map(x => x.name).join(' · '))) : null),
     badge(i.status));
 }
 // One-line hint on the list so the offers flow is visible without opening the item
@@ -196,7 +226,8 @@ async function renderItem(id) {
   const nextS = FLOW[at + 1];
   const err = h('div', { class: 'err' });
   const ownerOnly = ['qc_ok', 'rated'];
-  const canAdvance = nextS && (ME.role === 'owner' || !ownerOnly.includes(nextS));
+  const act = it.can_act; // false for an agent who is only quoting, before the order is given to them
+  const canAdvance = act && nextS && (ME.role === 'owner' || !ownerOnly.includes(nextS));
   const advance = async () => {
     try { await api(`/api/items/${id}/status`, { method: 'POST', body: { to: nextS } }); refresh(); }
     catch (e) { err.textContent = T.missingTitle + ': ' + (e.data.missing || []).map(k => T.need[k]).join('، '); }
@@ -241,17 +272,28 @@ async function renderItem(id) {
     if (it.status !== 'requested' && !it.quotes.length) return null;
     const owner = ME.role === 'owner';
     const rate = ME.settings && ME.settings.egp_per_rmb;
-    const cr = c.commission_rate;
     const reqBox = (() => {
       if (!owner || it.status !== 'requested') return it.spec_request ? h('div', { class: 'notice' }, h('b', {}, T.specRequest + ':'), h('div', { style: 'white-space:pre-wrap' }, (!owner && it.spec_request_en) || it.spec_request)) : null;
       const ta = h('textarea', { id: 'q-req', rows: 3, placeholder: T.specRequestHint }, it.spec_request || '');
+      const inv = (it.invited || []).map(x => x.id);
+      const [pick, picked] = agentPicker(inv.length ? inv : [curAgent()], T.sendTo);
       return h('div', { style: 'display:flex;flex-direction:column;gap:8px' },
         it.quote_requested_at ? h('div', { class: 'muted' }, T.quoteRequested + ' · ' + when(it.quote_requested_at)) : null,
         h('label', { for: 'q-req' }, T.specRequest, ta),
         ME.ai ? null : h('div', { class: 'muted' }, T.writeEnglish),
-        h('button', { class: 'btn primary', onclick: async () => { await api(`/api/items/${id}/quote-request`, { method: 'POST', body: { request: ta.value } }); refresh(); } }, it.quote_requested_at ? T.askAgain : T.askQuote));
+        pick,
+        h('button', { class: 'btn primary', onclick: async () => { const ids = picked(); if (!ids.length) return; await api(`/api/items/${id}/quote-request`, { method: 'POST', body: { request: ta.value, agent_ids: ids } }); refresh(); } }, it.quote_requested_at ? T.askAgain : T.askQuote));
     })();
+    const totalOf = (x) => { const t = x.unit_price_rmb * (it.qty || 1) + (x.domestic_ship_rmb || 0); return t + t * x.commission_rate; };
+    const live = it.quotes.filter(x => x.status === 'offered' || x.status === 'approved');
+    const best = live.length > 1 ? live.reduce((a, b) => totalOf(b) < totalOf(a) ? b : a) : null;
+    // Side by side: one row per offer, cheapest total first
+    const compare = owner && live.length > 1 ? h('div', { class: 'cmp' }, h('b', {}, T.compare),
+      h('table', {}, h('thead', {}, h('tr', {}, [T.agent, T.price1, T.totalWithCom, T.daysShort].map(x => h('th', {}, x)))),
+        h('tbody', {}, [...live].sort((a, b) => totalOf(a) - totalOf(b)).map(x => h('tr', { class: x === best ? 'best' : '' },
+          h('td', {}, (x === best ? '★ ' : '') + x.agent_name), h('td', {}, fmt(x.unit_price_rmb, 2) + ' ¥'), h('td', {}, fmt(totalOf(x), 2) + ' ¥'), h('td', {}, x.lead_days != null ? fmt(x.lead_days) : '—')))))) : null;
     const list = it.quotes.map((x, k) => {
+      const cr = x.commission_rate;
       const total = x.unit_price_rmb * (it.qty || 1) + (x.domestic_ship_rmb || 0);
       const com = total * cr;
       const rows = [
@@ -266,7 +308,7 @@ async function renderItem(id) {
       const specs = owner && x.specs_ar ? x.specs_ar : x.specs;
       const cls = x.status === 'approved' ? 'good' : x.status === 'offered' ? 'card' : 'card muted';
       return h('div', { class: cls, style: 'display:flex;flex-direction:column;gap:6px;border:1px solid var(--line, #ddd);border-radius:12px;padding:10px' },
-        h('div', { class: 'row between' }, h('b', {}, T.offer + ' ' + (k + 1)), h('span', { class: 'badge', style: 'background:' + ({ offered: '#B45309', approved: '#0E7C66', rejected: '#9B2C1F' }[x.status] || '#6B7280') }, T.quoteStatus[x.status] || x.status)),
+        h('div', { class: 'row between' }, h('b', {}, (owner && MULTI() ? '👤 ' + x.agent_name : T.offer + ' ' + (k + 1)) + (x === best ? ' ★' : '')), h('span', { class: 'badge', style: 'background:' + ({ offered: '#B45309', approved: '#0E7C66', rejected: '#9B2C1F' }[x.status] || '#6B7280') }, T.quoteStatus[x.status] || x.status)),
         h('div', { style: 'white-space:pre-wrap' }, specs),
         owner && x.specs_ar ? h('details', {}, h('summary', { class: 'muted' }, 'English'), h('div', { style: 'white-space:pre-wrap', dir: 'ltr' }, x.specs)) : null,
         rows.map(([l, v]) => h('div', { class: 'row between' }, h('span', {}, l), h('b', {}, v))),
@@ -277,27 +319,28 @@ async function renderItem(id) {
           h('button', { class: 'btn primary grow', onclick: async () => { await api(`/api/quotes/${x.id}/decide`, { method: 'POST', body: { action: 'approve' } }); refresh(); } }, T.approve),
           h('button', { class: 'btn grow', onclick: () => { const ta = h('textarea', { id: 'q-why', rows: 2 }); const md = modal(h('b', {}, T.rejectWhy), ta, h('div', { class: 'row' }, h('button', { class: 'btn primary grow', onclick: async () => { await api(`/api/quotes/${x.id}/decide`, { method: 'POST', body: { action: 'reject', note: ta.value } }); md.remove(); refresh(); } }, T.reject), h('button', { class: 'btn grow', onclick: () => md.remove() }, T.cancel))); } }, T.reject)) : null);
     });
-    const addBtn = it.status === 'requested' && (!owner || it.quotes.length) ? h('button', { class: 'btn' + (owner ? '' : ' primary'), onclick: () => quoteDialog(it, refresh) }, '+ ' + T.addOffer) : null;
-    return h('div', { class: 'card' }, h('b', {}, T.quotes), reqBox, list.length ? list : (it.quote_requested_at ? h('div', { class: 'muted' }, T.noOffers) : null), addBtn);
+    const addBtn = it.status === 'requested' && (!owner || (it.quotes.length && !MULTI())) ? h('button', { class: 'btn' + (owner ? '' : ' primary'), onclick: () => quoteDialog(it, refresh) }, '+ ' + T.addOffer) : null;
+    const sentTo = owner && MULTI() && (it.invited || []).length ? h('div', { class: 'muted' }, T.sentTo + ': ' + it.invited.map(x => x.name).join('، ')) : null;
+    return h('div', { class: 'card' }, h('b', {}, T.quotes), sentTo, reqBox, compare, list.length ? list : (it.quote_requested_at ? h('div', { class: 'muted' }, T.noOffers) : null), addBtn);
   })();
 
   // QC compare
   const qc = it.proofs.filter(p => p.type === 'qc_media' || p.type === 'warehouse_photo');
 
-  shell('#' + it.id + ' · ' + it.title, (it.qty || 1) + ' × · ' + T.status[it.status], [
+  shell('#' + it.id + ' · ' + it.title, (it.qty || 1) + ' × · ' + T.status[it.status] + (MULTI() && it.agent_name ? ' · 👤 ' + it.agent_name : ''), [
     h('a', { href: '#/items' }, '‹ ' + T.back),
     missingCard,
     quotesCard,
     h('div', { class: 'card steps' }, h('b', {}, T.steps), FLOW.map((s, i) => h('div', { class: 's' }, h('span', { class: 'dot ' + (i < at ? 'done' : i === at ? 'now' : '') }), h('span', { class: 'grow' }, T.status[s]), h('span', { class: 'muted' }, when(it[{ bought: 'bought_at', domestic: 'domestic_at', warehouse: 'warehouse_at', photos: 'photos_at', qc_ok: 'qc_at', shipped: 'shipped_at', arrived: 'arrived_at', rated: 'rated_at' }[s] || 'created_at'])))),
       canAdvance && nextS !== 'rated' ? h('button', { class: 'btn primary', onclick: advance }, T.next[nextS]) : null, err),
-    h('div', { class: 'card' }, h('b', {}, T.supplier), supForm, h('label', { for: 'f-pm' }, T.paymentMethod, pm),
+    !act ? null : h('div', { class: 'card' }, h('b', {}, T.supplier), supForm, h('label', { for: 'f-pm' }, T.paymentMethod, pm),
       h('div', { class: 'grid2' }, field('unit_price_rmb', T.unitPrice, it.unit_price_rmb), field('qty', T.qty, it.qty)),
       h('div', { class: 'grid2' }, field('courier', T.courier, it.courier, 'text'), field('tracking_no', T.trackingNo, it.tracking_no, 'text')),
       field('domestic_ship_rmb', T.domShip, it.domestic_ship_rmb)),
-    checks.length ? h('div', { class: 'card' }, h('b', {}, T.aiTitle), checks) : null,
-    h('div', { class: 'card' }, h('b', {}, T.proofs), proofs, h('div', { class: 'row', style: 'flex-wrap:wrap' }, proofBtns)),
+    checks.length && act ? h('div', { class: 'card' }, h('b', {}, T.aiTitle), checks) : null,
+    !act ? null : h('div', { class: 'card' }, h('b', {}, T.proofs), proofs, h('div', { class: 'row', style: 'flex-wrap:wrap' }, proofBtns)),
     qc.length && it.image ? h('div', { class: 'card' }, h('b', {}, T.status.qc_ok), h('div', { class: 'grid2' }, h('img', { src: fileUrl(it.image), style: 'width:100%;border-radius:10px', alt: '' }), isImg(qc[qc.length - 1].file) ? h('img', { src: fileUrl(qc[qc.length - 1].file), style: 'width:100%;border-radius:10px', alt: '' }) : h('a', { href: fileUrl(qc[qc.length - 1].file), target: '_blank' }, '▶'))) : null,
-    h('div', { class: 'card' }, h('b', {}, T.cost), costRows.map(([l, v]) => h('div', { class: 'row between' }, h('span', {}, l), h('b', {}, v))),
+    !act ? null : h('div', { class: 'card' }, h('b', {}, T.cost), costRows.map(([l, v]) => h('div', { class: 'row between' }, h('span', {}, l), h('b', {}, v))),
       ME.role === 'owner' ? h('div', { class: 'grid2' }, field('intl_ship_egp', T.intl, it.intl_ship_egp), field('customs_egp', T.customs, it.customs_egp), field('sell_price_egp', T.sell, it.sell_price_egp)) : null),
     ME.role === 'owner' && ['arrived', 'rated'].includes(it.status) ? h('div', { class: 'card' }, h('b', {}, T.rating),
       h('div', { class: 'row' }, ['good', 'ok', 'bad'].map(r => h('button', { class: 'btn grow' + (it.rating === r ? ' primary' : ''), onclick: async () => { await api('/api/items/' + id, { method: 'PATCH', body: { rating: r } }); if (it.status === 'arrived') await api(`/api/items/${id}/status`, { method: 'POST', body: { to: 'rated' } }); refresh(); } }, T[r]))),
@@ -354,7 +397,7 @@ async function renderTasks() {
 async function renderSuppliers() {
   const sups = await api('/api/suppliers');
   shell(T.tabs.suppliers, null, sups.length ? sups.map(s => h('div', { class: 'card' },
-    h('div', { class: 'row between' }, h('div', {}, h('b', { dir: 'ltr' }, s.name), h('div', { class: 'muted' }, s.platform + ' · ' + s.orders + ' ' + T.orders)),
+    h('div', { class: 'row between' }, h('div', {}, h('b', { dir: 'ltr' }, s.name), h('div', { class: 'muted' }, s.platform + ' · ' + s.orders + ' ' + T.orders + (MULTI() && s.agents && s.agents.length ? ' · 👤 ' + s.agents.join('، ') : ''))),
       h('span', { class: 'badge', style: 'background:' + (s.score == null ? '#5C6668' : s.score >= 8 ? '#0E7C66' : s.score >= 6 ? '#2459A6' : '#9B1C1C') }, s.score == null ? '—' : fmt(s.score, 1) + '/10')),
     s.avg_domestic_days != null ? h('div', { class: 'muted' }, T.avgDays + ': ' + fmt(s.avg_domestic_days, 1)) : null,
     s.link ? h('a', { href: s.link, target: '_blank', rel: 'noopener' }, s.link) : null,
@@ -363,16 +406,18 @@ async function renderSuppliers() {
 
 // ---------- ledger ----------
 async function renderLedger() {
-  const L = await api('/api/ledger');
+  const ag = ME.role === 'owner' ? curAgent() : null;
+  const L = await api('/api/ledger' + (ag ? '?agent=' + ag : ''));
   const amt = h('input', { id: 'l-amt', type: 'number', step: 'any' }), note = h('input', { id: 'l-note' });
-  shell(T.tabs.ledger, null, [
+  shell(T.tabs.ledger, MULTI() ? '👤 ' + L.agent_name + ' · ' + T.commission + ' ' + fmt(L.commission_rate * 100, 1) + '%' : null, [
+    agentChips(ag, () => renderLedger()),
     h('div', { class: 'grid4', style: 'grid-template-columns:repeat(3,minmax(0,1fr))' },
       h('div', { class: 'stat' }, h('span', {}, T.sent), h('b', {}, fmt(L.sent) + ' ¥')),
       h('div', { class: 'stat' }, h('span', {}, T.spent + ' + ' + T.commission), h('b', {}, fmt(L.spent + L.commission) + ' ¥')),
       h('div', { class: 'stat', style: 'background:#fff;color:#0E3B3D;border:1px solid #D8D3C8' }, h('span', { style: 'color:#3F5557' }, T.balance), h('b', {}, fmt(L.balance) + ' ¥'))),
     L.unproven.length ? h('div', { class: 'notice' }, T.unproven + ': ', L.unproven.map(u => h('a', { href: '#/items/' + u.id, style: 'margin-inline-end:8px' }, '#' + u.id))) : null,
     ME.role === 'owner' ? h('div', { class: 'card' }, h('b', {}, T.addTransfer), h('div', { class: 'grid2' }, h('label', { for: 'l-amt' }, T.amount, amt), h('label', { for: 'l-note' }, T.note, note)),
-      h('button', { class: 'btn primary', onclick: async () => { if (!amt.value) return; await api('/api/ledger', { method: 'POST', body: { kind: 'transfer_in', amount_rmb: amt.value, note: note.value } }); renderLedger(); } }, T.save)) : null,
+      h('button', { class: 'btn primary', onclick: async () => { if (!amt.value) return; await api('/api/ledger', { method: 'POST', body: { kind: 'transfer_in', amount_rmb: amt.value, note: note.value, agent_id: L.agent_id } }); renderLedger(); } }, T.save)) : null,
     L.rows.map(r => h('div', { class: 'card', style: 'flex-direction:row;align-items:center' },
       h('div', { class: 'grow' }, h('div', { style: 'font-weight:600' }, r.kind === 'transfer_in' ? T.sent : (r.item_id ? '#' + r.item_id + ' ' + (r.title || '') : r.note)), h('div', { class: 'muted' }, when(r.created_at) + (r.note ? ' · ' + r.note : ''))),
       h('b', { dir: 'ltr', style: 'color:' + (r.kind === 'transfer_in' ? '#0E7C66' : '#1B2426') }, (r.kind === 'transfer_in' ? '+' : '-') + fmt(r.amount_rmb, 2) + ' ¥')))
@@ -394,9 +439,43 @@ async function renderReport() {
     R.consolidation ? h('div', { class: 'good' }, h('b', {}, T.consolidate), h('div', {}, T.consolidateText.replace('{ready}', R.consolidation.ready.map(x => '#' + x.id).join('، ') || '—').replace('{soon}', R.consolidation.soon.map(x => '#' + x.id).join('، ') || '—'))) : null,
     h('div', { class: 'card' }, h('b', {}, T.notifications), notes.slice(0, 20).map(n => h('div', { class: 'muted', style: 'white-space:pre-wrap' }, when(n.created_at) + ' · ' + n.text)),
       h('button', { class: 'btn', onclick: async () => { await api('/api/reminders/run', { method: 'POST' }); renderReport(); } }, T.runReminders)),
+    R.per_agent.length > 1 ? h('div', { class: 'card' }, h('b', {}, T.perAgent),
+      h('div', { class: 'cmp' }, h('table', {}, h('thead', {}, h('tr', {}, [T.agent, T.openOrders, T.offersN, T.approvedN, T.spent, T.score].map(x => h('th', {}, x)))),
+        h('tbody', {}, R.per_agent.filter(a => a.active).map(a => h('tr', {}, h('td', {}, a.name), h('td', {}, fmt(a.open)), h('td', {}, fmt(a.offers)), h('td', {}, fmt(a.approved)), h('td', {}, fmt(a.spent_rmb) + ' ¥'), h('td', {}, a.rating == null ? '—' : fmt(a.rating, 1)))))))) : null,
+    agentsCard(),
     h('div', { class: 'card' }, h('b', {}, T.settings), h('label', { for: 'r-rate' }, T.rate, rate),
       h('button', { class: 'btn primary', onclick: async () => { await api('/api/settings', { method: 'POST', body: { egp_per_rmb: rate.value } }); ME = await api('/api/me'); renderReport(); } }, T.save))
   ]);
 }
+
+// Dr. Mahmoud adds and edits his agents here
+function agentsCard() {
+  const reload = async () => { ME = await api('/api/me'); renderReport(); };
+  const dialog = (a) => {
+    const name = h('input', { id: 'ag-name', value: a ? a.name : '' });
+    const pin = h('input', { id: 'ag-pin', type: 'text', inputmode: 'numeric', placeholder: a ? T.pinKeep : '' });
+    const com = h('input', { id: 'ag-com', type: 'number', step: 'any', value: fmtPct(a ? a.commission : ME.settings.commission) });
+    const err = h('div', { class: 'err' });
+    const md = modal(h('b', {}, a ? T.editAgent : T.addAgent),
+      h('label', { for: 'ag-name' }, T.agentName, name), h('label', { for: 'ag-pin' }, T.agentPin, pin), h('label', { for: 'ag-com' }, T.commissionPct, com),
+      a ? null : h('div', { class: 'muted' }, T.agentPinHint), err,
+      h('div', { class: 'row' }, h('button', { class: 'btn primary grow', onclick: async () => {
+        try {
+          const body = { name: name.value, commission_pct: com.value };
+          if (pin.value || !a) body.pin = pin.value;
+          await api(a ? '/api/agents/' + a.id : '/api/agents', { method: a ? 'PATCH' : 'POST', body });
+          md.remove(); reload();
+        } catch (e) { err.textContent = T.agentErr[e.message] || e.message; }
+      } }, T.save), h('button', { class: 'btn grow', onclick: () => md.remove() }, T.cancel)));
+  };
+  return h('div', { class: 'card' }, h('b', {}, T.agents),
+    (ME.agents || []).map(a => h('div', { class: 'row between', style: 'gap:8px;' + (a.active ? '' : 'opacity:.55') },
+      h('div', { class: 'grow' }, h('b', {}, a.name), h('div', { class: 'muted' }, T.commission + ' ' + fmtPct(a.commission) + '%' + (a.active ? '' : ' · ' + T.inactive))),
+      h('button', { class: 'btn small', onclick: () => dialog(a) }, T.edit),
+      h('button', { class: 'btn small', onclick: async () => { try { await api('/api/agents/' + a.id, { method: 'PATCH', body: { active: !a.active } }); reload(); } catch (e) { alertBox(T.agentErr[e.message] || e.message); } } }, a.active ? T.stop : T.activate))),
+    h('button', { class: 'btn primary', onclick: () => dialog(null) }, '+ ' + T.addAgent));
+}
+const fmtPct = (x) => x == null ? '' : String(Math.round(x * 1000) / 10);
+function alertBox(text) { const md = modal(h('div', {}, text), h('button', { class: 'btn primary', onclick: () => md.remove() }, 'OK')); }
 
 boot();

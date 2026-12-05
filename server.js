@@ -18,9 +18,11 @@ const MAX_UPLOAD = 25 * 1024 * 1024;
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 const db = new DatabaseSync(path.join(DATA_DIR, 'app.db'));
+const q1sql = (sql) => db.prepare(sql).get();
 db.exec(`
 PRAGMA journal_mode=WAL;
-CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, role TEXT UNIQUE, name TEXT, pin_hash TEXT, token TEXT);
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, role TEXT, name TEXT, pin_hash TEXT, token TEXT, commission REAL, active INTEGER DEFAULT 1, created_at TEXT);
+CREATE TABLE IF NOT EXISTS item_agents(item_id INTEGER, agent_id INTEGER, created_at TEXT, PRIMARY KEY(item_id, agent_id));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS suppliers(id INTEGER PRIMARY KEY, name TEXT, platform TEXT, link TEXT, contact TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS items(
@@ -39,8 +41,15 @@ CREATE TABLE IF NOT EXISTS quotes(id INTEGER PRIMARY KEY, item_id INTEGER, suppl
 CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY, role TEXT, item_id INTEGER, text TEXT, read INTEGER DEFAULT 0, created_at TEXT);
 `);
 
+// Version 1 had one agent: users.role was UNIQUE. Rebuild the table so there can be several agents.
+if (/role TEXT UNIQUE/.test((q1sql("SELECT sql FROM sqlite_master WHERE name='users'") || {}).sql || '')) {
+  db.exec(`BEGIN;
+    CREATE TABLE users_v2(id INTEGER PRIMARY KEY, role TEXT, name TEXT, pin_hash TEXT, token TEXT, commission REAL, active INTEGER DEFAULT 1, created_at TEXT);
+    INSERT INTO users_v2(id,role,name,pin_hash,token,active) SELECT id,role,name,pin_hash,token,1 FROM users;
+    DROP TABLE users; ALTER TABLE users_v2 RENAME TO users; COMMIT;`);
+}
 // Columns added after the first release
-for (const [t, c] of [['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT']]) {
+for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTEGER'], ['ledger', 'agent_id INTEGER'], ['quotes', 'agent_id INTEGER'], ['notifications', 'user_id INTEGER'], ['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT']]) {
   try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${c}`); } catch { /* already there */ }
 }
 const now = () => new Date().toISOString();
@@ -60,12 +69,39 @@ function ensureUser(role, name, pin) {
   else if (u && pin && u.pin_hash !== hashPin(pin)) run('UPDATE users SET pin_hash=? WHERE role=?', hashPin(pin), role);
 }
 ensureUser('owner', process.env.OWNER_NAME || 'Dr. Mahmoud', process.env.OWNER_PIN);
+// AGENT_PIN in the settings file belongs to the first agent. It is applied when it changes,
+// so a PIN set later in the app is not overwritten on every restart.
+(function seedFirstAgent(pin) {
+  const first = q1("SELECT * FROM users WHERE role='agent' ORDER BY id LIMIT 1");
+  if (!first && pin) run("INSERT INTO users(role,name,pin_hash,active,created_at) VALUES('agent',?,?,1,?)", process.env.AGENT_NAME || 'Agent', hashPin(pin), now());
+  else if (first && pin && getSetting('agent_env_pin') !== hashPin(pin)) run('UPDATE users SET pin_hash=? WHERE id=?', hashPin(pin), first.id);
+  if (pin) setSetting('agent_env_pin', hashPin(pin));
+})(process.env.AGENT_PIN);
+const OWNER_ID = () => (q1("SELECT id FROM users WHERE role='owner' ORDER BY id LIMIT 1") || {}).id;
+const agentList = () => q("SELECT id,name,commission,active FROM users WHERE role='agent' ORDER BY id");
+const activeAgents = () => agentList().filter(a => a.active);
+const agentById = (id) => id ? q1("SELECT id,name,commission,active FROM users WHERE role='agent' AND id=?", id) : null;
+const agentName = (id) => (agentById(id) || {}).name || 'Agent';
+const defaultCommission = () => Number(getSetting('commission', '0.05'));
+const commissionFor = (agentId) => { const a = agentById(agentId); return a && a.commission != null ? a.commission : defaultCommission(); };
+
+// One-time move of version-1 data to the first agent
+if (!getSetting('multi_agent_migrated')) {
+  const first = q1("SELECT id FROM users WHERE role='agent' ORDER BY id LIMIT 1");
+  if (first) {
+    for (const t of ['items', 'messages', 'ledger', 'quotes']) run(`UPDATE ${t} SET agent_id=? WHERE agent_id IS NULL`, first.id);
+    run("UPDATE notifications SET user_id=? WHERE user_id IS NULL AND role='agent'", first.id);
+    run("UPDATE notifications SET user_id=? WHERE user_id IS NULL AND role='owner'", OWNER_ID());
+    run('INSERT OR IGNORE INTO item_agents(item_id,agent_id,created_at) SELECT id,?,? FROM items', first.id, now());
+    setSetting('multi_agent_migrated', now());
+  }
+}
 ensureUser('agent', process.env.AGENT_NAME || 'Agent', process.env.AGENT_PIN);
 
 function userFrom(req) {
   const m = /(?:^|;\s*)tok=([a-f0-9]+)/.exec(req.headers.cookie || '');
   const tok = m ? m[1] : (req.headers['x-token'] || '');
-  return tok ? q1('SELECT id,role,name FROM users WHERE token=?', tok) : null;
+  return tok ? q1('SELECT id,role,name FROM users WHERE token=? AND active=1', tok) : null;
 }
 
 // ---------- workflow ----------
@@ -76,12 +112,39 @@ const DIRECT = ['wechat_pay', 'alipay_direct', 'bank_direct'];
 function proofsOf(id) { return q('SELECT * FROM proofs WHERE item_id=? ORDER BY id', id); }
 function has(proofs, type) { return proofs.some(p => p.type === type); }
 function quotesOf(id) { return q('SELECT * FROM quotes WHERE item_id=? ORDER BY id', id); }
+const invitedOf = (id) => q('SELECT agent_id FROM item_agents WHERE item_id=? ORDER BY agent_id', id).map(r => r.agent_id);
+// Who does the buying: the agent of the approved offer, or the only agent the request went to
+function syncAssign(itemId) {
+  const ok = q1("SELECT agent_id FROM quotes WHERE item_id=? AND status='approved' ORDER BY id DESC LIMIT 1", itemId);
+  const inv = invitedOf(itemId);
+  const item = q1('SELECT status, agent_id FROM items WHERE id=?', itemId);
+  let a = ok ? ok.agent_id : (inv.length === 1 ? inv[0] : null);
+  if (item.status !== 'requested' && item.agent_id) a = item.agent_id; // never move an order that is already bought
+  run('UPDATE items SET agent_id=? WHERE id=?', a, itemId);
+  return a;
+}
+function canSee(user, item) {
+  if (user.role === 'owner') return true;
+  if (item.agent_id === user.id) return true;
+  return item.agent_id == null && item.status === 'requested' && invitedOf(item.id).includes(user.id);
+}
+const canAct = (user, item) => user.role === 'owner' || item.agent_id === user.id;
+function invite(itemId, agentIds) {
+  for (const a of agentIds) run('INSERT OR IGNORE INTO item_agents(item_id,agent_id,created_at) VALUES(?,?,?)', itemId, a, now());
+  return syncAssign(itemId);
+}
+// Valid active agent ids from a request body, or a fallback
+function pickAgents(ids, fallback) {
+  const act = activeAgents().map(a => a.id);
+  const v = (Array.isArray(ids) ? ids : ids != null ? [ids] : []).map(Number).filter(x => act.includes(x));
+  return v.length ? [...new Set(v)] : (fallback && act.includes(fallback) ? [fallback] : act.slice(0, 1));
+}
 
 // What is still required from the agent for an item, given its status.
-function missing(item, proofs = proofsOf(item.id)) {
+function missing(item, proofs = proofsOf(item.id), quotes = quotesOf(item.id)) {
   const m = [];
   const at = FLOW.indexOf(item.status);
-  if (item.status === 'requested' && item.quote_requested_at && !quotesOf(item.id).length) m.push('quote');
+  if (item.status === 'requested' && item.quote_requested_at && !quotes.length) m.push('quote');
   if (at >= 1) {
     if (!item.supplier_id) m.push('supplier');
     if (!has(proofs, 'store_link')) m.push('store_link');
@@ -114,7 +177,7 @@ function gate(item, to, proofs) {
 }
 
 function costs(item) {
-  const c = Number(getSetting('commission', '0.05'));
+  const c = commissionFor(item.agent_id);
   const rate = Number(getSetting('egp_per_rmb', '0')) || null;
   const qty = item.qty || 1;
   const goods = item.unit_price_rmb != null ? item.unit_price_rmb * qty : null;
@@ -127,19 +190,31 @@ function costs(item) {
   return { commission_rate: c, egp_per_rmb: rate, goods_rmb: goods, domestic_rmb: dom, commission_rmb: commission, total_rmb: totalRmb, total_egp: totalEgp, unit_cost_egp: unitEgp, margin };
 }
 
-function itemView(item) {
+function itemView(item, user) {
   const proofs = proofsOf(item.id);
+  const owner = !user || user.role === 'owner';
+  const quotes = quotesOf(item.id).filter(x => owner || x.agent_id === user.id)
+    .map(x => ({ ...x, agent_name: agentName(x.agent_id), commission_rate: commissionFor(x.agent_id) }));
   const supplier = item.supplier_id ? q1('SELECT * FROM suppliers WHERE id=?', item.supplier_id) : null;
   const checks = q('SELECT * FROM ai_checks WHERE item_id=? ORDER BY id DESC', item.id).map(c => ({ ...c, result: JSON.parse(c.result) }));
-  return { ...item, proofs, supplier, missing: missing(item, proofs), costs: costs(item), ai_checks: checks, quotes: quotesOf(item.id) };
+  return { ...item, proofs, supplier, missing: missing(item, proofs, quotes), costs: costs(item), ai_checks: checks, quotes,
+    agent_name: item.agent_id ? agentName(item.agent_id) : null,
+    invited: owner ? invitedOf(item.id).map(id => ({ id, name: agentName(id) })) : undefined,
+    can_act: !user || canAct(user, item) };
 }
 
-function sysMsg(body, item_id = null, body_ar = null) {
-  run('INSERT INTO messages(by_role,kind,body,body_ar,item_id,created_at) VALUES(?,?,?,?,?,?)', 'system', 'system', body, body_ar, item_id, now());
+// Each agent has their own conversation with Dr. Mahmoud (messages.agent_id)
+function sysMsg(body, item_id = null, body_ar = null, agent_id = null) {
+  if (agent_id == null && item_id) agent_id = (q1('SELECT agent_id FROM items WHERE id=?', item_id) || {}).agent_id;
+  if (agent_id == null && item_id) { for (const a of invitedOf(item_id)) sysMsg(body, item_id, body_ar, a); return; }
+  run('INSERT INTO messages(by_role,kind,body,body_ar,item_id,agent_id,created_at) VALUES(?,?,?,?,?,?,?)', 'system', 'system', body, body_ar, item_id, agent_id, now());
 }
-function notify(role, text, item_id = null) {
-  run('INSERT INTO notifications(role,item_id,text,created_at) VALUES(?,?,?,?)', role, item_id, text, now());
+function notify(userId, text, item_id = null) {
+  if (!userId) return;
+  const u = q1('SELECT role FROM users WHERE id=?', userId);
+  run('INSERT INTO notifications(role,user_id,item_id,text,created_at) VALUES(?,?,?,?,?)', u ? u.role : 'agent', userId, item_id, text, now());
 }
+const notifyOwner = (text, item_id = null) => notify(OWNER_ID(), text, item_id);
 
 // ---------- daily reminders ----------
 const LABEL_EN = { quote: 'specifications and price offer', approved_quote: "Dr. Mahmoud's approval of an offer", supplier: 'supplier details', store_link: 'supplier store link', payment: 'order page or payment receipt', supplier_card: "supplier's shop page / business card (direct transfer)", price: 'unit price', tracking_no: 'domestic tracking number', warehouse_photo: 'warehouse photos', qc_media: 'photos/video from all sides before shipping' };
@@ -148,11 +223,28 @@ const STATUS_AR = { requested: 'لم يُشترَ', bought: 'اشتُري', dome
 const daysSince = (iso) => iso ? Math.floor((Date.now() - Date.parse(iso)) / 86400000) : 0;
 
 function runReminders() {
-  const items = q("SELECT * FROM items WHERE status NOT IN ('arrived','rated')");
+  const allOwner = [];
+  let agentsReminded = 0;
+  for (const ag of activeAgents()) {
+    const r = remindAgent(ag);
+    if (r.agentLines.length) agentsReminded++;
+    if (r.ownerLines.length) allOwner.push((activeAgents().length > 1 ? `【${ag.name}】\n` : '') + r.ownerLines.join('\n'));
+  }
+  if (allOwner.length) notifyOwner('ملخص اليوم:\n' + allOwner.join('\n'));
+  setSetting('last_reminder', now());
+  return { agents: agentsReminded, owner: allOwner.length };
+}
+function remindAgent(ag) {
+  const items = q("SELECT * FROM items WHERE status NOT IN ('arrived','rated')").filter(it => canSee({ role: 'agent', id: ag.id }, it));
   const agentLines = [], ownerLines = [];
   for (const it of items) {
-    const miss = missing(it);
-    const waiting = it.status === 'requested' ? quotesOf(it.id).filter(x => x.status === 'offered').length : 0;
+    const mine = quotesOf(it.id).filter(x => x.agent_id === ag.id);
+    const miss = missing(it, proofsOf(it.id), mine);
+    if (it.agent_id !== ag.id) { // still competing for this order: only the offer is asked for
+      if (miss.includes('quote')) { agentLines.push(`#${it.id} ${it.title}: please send your specifications and price offer.`); ownerLines.push(`#${it.id} ${it.title}: لسه ما بعتش عرض`); }
+      continue;
+    }
+    const waiting = it.status === 'requested' ? mine.filter(x => x.status === 'offered').length : 0;
     if (waiting) ownerLines.push(`#${it.id} ${it.title}: ${waiting} عرض سعر مستني موافقتك`);
     if (it.status === 'requested' && daysSince(it.created_at) >= 1 && !waiting) {
       agentLines.push(`#${it.id} ${it.title}: new request waiting ${daysSince(it.created_at)} day(s). Please reply with an offer.`);
@@ -161,17 +253,15 @@ function runReminders() {
     if (miss.length) {
       agentLines.push(`#${it.id} ${it.title}: please upload ${miss.map(k => LABEL_EN[k]).join(', ')}.`);
       ownerLines.push(`#${it.id} ${it.title}: ناقص ${miss.map(k => LABEL_AR[k]).join('، ')}`);
-      notify('agent', `#${it.id}: missing ${miss.map(k => LABEL_EN[k]).join(', ')}`, it.id);
+      notify(ag.id, `#${it.id}: missing ${miss.map(k => LABEL_EN[k]).join(', ')}`, it.id);
     }
     if (it.status === 'domestic' && daysSince(it.tracking_updated_at || it.domestic_at) >= STALL_DAYS) {
       ownerLines.push(`#${it.id} ${it.title}: الشحنة المحلية بدون تحديث منذ ${daysSince(it.tracking_updated_at || it.domestic_at)} يوم`);
       agentLines.push(`#${it.id} ${it.title}: domestic shipment has no update for ${daysSince(it.tracking_updated_at || it.domestic_at)} days. Please check with the supplier.`);
     }
   }
-  if (agentLines.length) sysMsg('Daily reminder for the agent:\n' + agentLines.map(l => '• ' + l).join('\n'), null, 'تذكير يومي أُرسل للوكيل:\n' + ownerLines.map(l => '• ' + l).join('\n'));
-  if (ownerLines.length) notify('owner', 'ملخص اليوم:\n' + ownerLines.join('\n'));
-  setSetting('last_reminder', now());
-  return { agent: agentLines.length, owner: ownerLines.length };
+  if (agentLines.length) sysMsg('Daily reminder:\n' + agentLines.map(l => '• ' + l).join('\n'), null, 'تذكير يومي أُرسل للوكيل:\n' + ownerLines.map(l => '• ' + l).join('\n'), ag.id);
+  return { agentLines, ownerLines };
 }
 function localDateHour() {
   const f = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hour12: false });
@@ -187,13 +277,13 @@ setInterval(() => {
 const AI_PREFIX = /^\s*@(ai|مساعد|المساعد)(?=[\s:,،]|$)[:,،]?\s*/i;
 function bg(label, fn) { if (!ai.enabled) return; fn().catch(e => console.error('[ai]', label, e.message)); }
 
-function aiOnMessage(msgId, role, text) {
+function aiOnMessage(msgId, role, text, agentId = null, user = null) {
   if (AI_PREFIX.test(text)) {
     return bg('answer', async () => {
-      const snapshot = q('SELECT * FROM items ORDER BY id DESC LIMIT 200').map(itemView).map(i => ({ id: i.id, title: i.title, qty: i.qty, status: i.status, missing: i.missing, supplier: i.supplier && i.supplier.name, unit_price_rmb: i.unit_price_rmb, costs: i.costs, created_at: i.created_at, bought_at: i.bought_at, warehouse_at: i.warehouse_at, rating: i.rating }));
+      const snapshot = q('SELECT * FROM items ORDER BY id DESC LIMIT 200').filter(i => !user || canSee(user, i)).map(i => itemView(i, user)).map(i => ({ agent: i.agent_name, id: i.id, title: i.title, qty: i.qty, status: i.status, missing: i.missing, supplier: i.supplier && i.supplier.name, unit_price_rmb: i.unit_price_rmb, costs: i.costs, created_at: i.created_at, bought_at: i.bought_at, warehouse_at: i.warehouse_at, rating: i.rating }));
       const lang = role === 'owner' ? 'ar' : 'en';
       const reply = await ai.answer(text.replace(AI_PREFIX, ''), snapshot, lang);
-      if (lang === 'ar') sysMsg(reply, null, reply); else sysMsg(reply);
+      if (lang === 'ar') sysMsg(reply, null, reply, agentId); else sysMsg(reply, null, null, agentId);
     });
   }
   bg('translate', async () => {
@@ -214,14 +304,14 @@ function aiOnProof(itemId, proofId) {
       run('INSERT INTO ai_checks(item_id,proof_id,kind,result,created_at) VALUES(?,?,?,?,?)', itemId, proofId, 'proof', JSON.stringify(r), now());
       const warn = r.flags.length ? '⚠️ ' : '✓ ';
       sysMsg(`#${itemId}: assistant checked the ${LABEL_EN[proof.type] || proof.type}.` + (r.flags.length ? ` Please clarify: ${r.flags.join(', ').replace(/_/g, ' ')}.` : ''), itemId, `${warn}#${itemId} مراجعة المساعد: ${r.summary_ar}`);
-      if (r.flags.length) notify('owner', `⚠️ #${itemId} ${item.title}: ${r.summary_ar}`, itemId);
+      if (r.flags.length) notifyOwner(`⚠️ #${itemId} ${item.title}: ${r.summary_ar}`, itemId);
     }
     if (['warehouse_photo', 'qc_media'].includes(proof.type) && item.image) {
       const r = await ai.compareQC(UPLOAD_DIR, item, proof.file);
       if (!r) return;
       run('INSERT INTO ai_checks(item_id,proof_id,kind,result,created_at) VALUES(?,?,?,?,?)', itemId, proofId, 'qc', JSON.stringify(r), now());
       sysMsg(r.question_for_agent_en ? `#${itemId} quality check: ${r.question_for_agent_en}` : `#${itemId}: warehouse photo checked against the original.`, itemId, `${r.verdict === 'looks_ok' ? '✓' : '⚠️'} #${itemId} فحص الجودة: ${r.summary_ar}`);
-      if (r.verdict !== 'looks_ok') notify('owner', `⚠️ #${itemId} ${item.title}: ${r.summary_ar}`, itemId);
+      if (r.verdict !== 'looks_ok') notifyOwner(`⚠️ #${itemId} ${item.title}: ${r.summary_ar}`, itemId);
     }
   });
 }
@@ -262,8 +352,9 @@ async function api(req, res, url, user) {
 
   if (p === '/api/login' && m === 'POST') {
     const { role, pin } = await json(req);
-    const u = q1('SELECT * FROM users WHERE role=?', role);
-    if (!u || u.pin_hash !== hashPin(String(pin || ''))) return send(res, 401, { error: 'bad_pin' });
+    // Several agents: the PIN tells which one is logging in
+    const u = q1('SELECT * FROM users WHERE role=? AND active=1 AND pin_hash=? ORDER BY id LIMIT 1', role, hashPin(String(pin || '')));
+    if (!u) return send(res, 401, { error: 'bad_pin' });
     const tok = crypto.randomBytes(24).toString('hex');
     run('UPDATE users SET token=? WHERE id=?', tok, u.id);
     return send(res, 200, { role: u.role, name: u.name }, { 'set-cookie': `tok=${tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000` });
@@ -271,7 +362,38 @@ async function api(req, res, url, user) {
   if (!user) return send(res, 401, { error: 'login' });
   const role = user.role;
 
-  if (p === '/api/me') return send(res, 200, { ...user, ai: ai.enabled, settings: { commission: Number(getSetting('commission')), egp_per_rmb: Number(getSetting('egp_per_rmb')) } });
+  if (p === '/api/me') return send(res, 200, { ...user, ai: ai.enabled, commission: role === 'agent' ? commissionFor(user.id) : undefined,
+    agents: role === 'owner' ? agentList().map(a => ({ ...a, commission: commissionFor(a.id) })) : undefined,
+    settings: { commission: defaultCommission(), egp_per_rmb: Number(getSetting('egp_per_rmb')) } });
+
+  // ---- agents (owner manages them) ----
+  if (p === '/api/agents' && m === 'POST' && role === 'owner') {
+    const b = await json(req);
+    const pin = String(b.pin || '').trim(), name = String(b.name || '').trim().slice(0, 60);
+    if (!name || !/^\d{4,10}$/.test(pin)) return send(res, 400, { error: 'name_pin' });
+    if (q1('SELECT 1 FROM users WHERE pin_hash=?', hashPin(pin))) return send(res, 409, { error: 'pin_taken' });
+    const c = num(b.commission_pct);
+    run("INSERT INTO users(role,name,pin_hash,commission,active,created_at) VALUES('agent',?,?,?,1,?)", name, hashPin(pin), c == null ? null : c / 100, now());
+    return send(res, 200, { agents: agentList().map(a => ({ ...a, commission: commissionFor(a.id) })) });
+  }
+  if ((r = /^\/api\/agents\/(\d+)$/.exec(p)) && m === 'PATCH' && role === 'owner') {
+    const a = agentById(Number(r[1]));
+    if (!a) return send(res, 404, { error: 'not_found' });
+    const b = await json(req);
+    if (b.name != null && String(b.name).trim()) run('UPDATE users SET name=? WHERE id=?', String(b.name).trim().slice(0, 60), a.id);
+    if (b.commission_pct != null && b.commission_pct !== '') run('UPDATE users SET commission=? WHERE id=?', Number(b.commission_pct) / 100, a.id);
+    if (b.pin) {
+      const pin = String(b.pin).trim();
+      if (!/^\d{4,10}$/.test(pin)) return send(res, 400, { error: 'name_pin' });
+      if (q1('SELECT 1 FROM users WHERE pin_hash=? AND id!=?', hashPin(pin), a.id)) return send(res, 409, { error: 'pin_taken' });
+      run('UPDATE users SET pin_hash=?, token=NULL WHERE id=?', hashPin(pin), a.id);
+    }
+    if (b.active != null) {
+      if (!b.active && activeAgents().length <= 1 && a.active) return send(res, 409, { error: 'last_agent' });
+      run('UPDATE users SET active=?, token=CASE WHEN ?=0 THEN NULL ELSE token END WHERE id=?', b.active ? 1 : 0, b.active ? 1 : 0, a.id);
+    }
+    return send(res, 200, { agents: agentList().map(x => ({ ...x, commission: commissionFor(x.id) })) });
+  }
   if (p === '/api/logout' && m === 'POST') { run('UPDATE users SET token=NULL WHERE id=?', user.id); return send(res, 200, {}, { 'set-cookie': 'tok=; Path=/; Max-Age=0' }); }
 
   if (p === '/api/upload' && m === 'POST') {
@@ -286,36 +408,49 @@ async function api(req, res, url, user) {
     return send(res, 200, { file: name });
   }
 
+  // The conversation: an agent always gets their own; Dr. Mahmoud picks the agent
+  const convo = (asked) => role === 'agent' ? user.id : (agentById(Number(asked)) ? Number(asked) : (activeAgents()[0] || agentList()[0] || {}).id);
   if (p === '/api/messages' && m === 'GET') {
     const after = Number(url.searchParams.get('after') || 0);
-    return send(res, 200, q('SELECT * FROM messages WHERE id>? ORDER BY id DESC LIMIT 200', after).reverse());
+    return send(res, 200, q('SELECT * FROM messages WHERE id>? AND agent_id=? ORDER BY id DESC LIMIT 200', after, convo(url.searchParams.get('agent'))).reverse());
   }
   if (p === '/api/messages' && m === 'POST') {
     const b = await json(req);
     let itemId = b.item_id || null;
+    const here = convo(b.agent_id);
     if (b.new_item && role === 'owner') {
-      // A photo or product name from Dr. Mahmoud becomes a new tracked item
+      // A photo or product name from Dr. Mahmoud becomes a new tracked item, sent to one or more agents
+      const to = pickAgents(b.agent_ids, here);
       const info = run('INSERT INTO items(title,qty,image,link,created_at,updated_at) VALUES(?,?,?,?,?,?)', String(b.title || b.body || 'Product').slice(0, 120), Number(b.qty) || 1, b.file || null, b.link || null, now(), now());
       itemId = Number(info.lastInsertRowid);
+      invite(itemId, to);
+      const title = b.title || b.body || '';
+      const many = to.length > 1;
+      for (const a of to) {
+        const mi = run('INSERT INTO messages(by_role,kind,body,file,item_id,agent_id,created_at) VALUES(?,?,?,?,?,?,?)', role, b.file ? 'image' : 'text', b.body || '', b.file || null, itemId, a, now());
+        if (b.body) aiOnMessage(Number(mi.lastInsertRowid), role, String(b.body), a, user);
+        sysMsg(`New request #${itemId}: ${title}. Please find the best offer and add it on the item page (specs and price).${many ? ' Other agents may also send offers.' : ''}`, itemId,
+          `طلب جديد #${itemId}: ${title}. اتبعت ${many ? 'لـ ' + to.map(agentName).join(' و') : 'للوكيل'} عشان يبعت أفضل عرض.`, a);
+        notify(a, `New request #${itemId}`, itemId);
+      }
+      return send(res, 200, { ok: true, item_id: itemId });
     }
-    const mi = run('INSERT INTO messages(by_role,kind,body,file,item_id,created_at) VALUES(?,?,?,?,?,?)', role, b.file ? 'image' : 'text', b.body || '', b.file || null, itemId, now());
-    if (b.body) aiOnMessage(Number(mi.lastInsertRowid), role, String(b.body));
-    if (b.new_item && role === 'owner') {
-      sysMsg(`New request #${itemId}: ${b.title || b.body || ''}. Agent: please find the best offer. When you buy, upload the supplier store link and payment receipt.`, itemId, `طلب جديد #${itemId}: ${b.title || b.body || ''}. طلبت من الوكيل أفضل عرض، وعند الشراء يرفع لينك المحل وإيصال الدفع.`);
-      notify('agent', `New request #${itemId}`, itemId);
-    }
+    if (itemId) { const it = q1('SELECT * FROM items WHERE id=?', itemId); if (!it || !canSee(user, it)) itemId = null; }
+    const mi = run('INSERT INTO messages(by_role,kind,body,file,item_id,agent_id,created_at) VALUES(?,?,?,?,?,?,?)', role, b.file ? 'image' : 'text', b.body || '', b.file || null, itemId, here, now());
+    if (b.body) aiOnMessage(Number(mi.lastInsertRowid), role, String(b.body), here, user);
     return send(res, 200, { ok: true, item_id: itemId });
   }
 
   if (p === '/api/items' && m === 'GET') {
-    return send(res, 200, q('SELECT * FROM items ORDER BY id DESC').map(itemView));
+    return send(res, 200, q('SELECT * FROM items ORDER BY id DESC').filter(i => canSee(user, i)).map(i => itemView(i, user)));
   }
   if ((r = /^\/api\/items\/(\d+)$/.exec(p))) {
     const id = Number(r[1]);
     const item = q1('SELECT * FROM items WHERE id=?', id);
-    if (!item) return send(res, 404, { error: 'not_found' });
-    if (m === 'GET') return send(res, 200, itemView(item));
+    if (!item || !canSee(user, item)) return send(res, 404, { error: 'not_found' });
+    if (m === 'GET') return send(res, 200, itemView(item, user));
     if (m === 'PATCH') {
+      if (!canAct(user, item)) return send(res, 403, { error: 'not_your_order' });
       const b = await json(req);
       const agentFields = ['supplier_id', 'payment_method', 'unit_price_rmb', 'domestic_ship_rmb', 'courier', 'tracking_no', 'qty'];
       const ownerFields = ['title', 'qty', 'link', 'intl_ship_egp', 'customs_egp', 'sell_price_egp', 'rating', 'rating_note', 'supplier_id', 'unit_price_rmb'];
@@ -332,7 +467,7 @@ async function api(req, res, url, user) {
         run('UPDATE items SET supplier_id=? WHERE id=?', Number(info.lastInsertRowid), id);
         if (s.link) run('INSERT INTO proofs(item_id,type,value,by_role,created_at) VALUES(?,?,?,?,?)', id, 'store_link', s.link, role, now());
       }
-      return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id)));
+      return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id), user));
     }
   }
   if ((r = /^\/api\/items\/(\d+)\/proofs$/.exec(p)) && m === 'POST') {
@@ -340,18 +475,22 @@ async function api(req, res, url, user) {
     const b = await json(req);
     const types = ['store_link', 'payment', 'supplier_card', 'warehouse_photo', 'qc_media', 'chat_screenshot', 'tracking'];
     if (!types.includes(b.type)) return send(res, 400, { error: 'bad_type' });
+    const it0 = q1('SELECT * FROM items WHERE id=?', id);
+    if (!it0 || !canSee(user, it0)) return send(res, 404, { error: 'not_found' });
+    if (!canAct(user, it0)) return send(res, 403, { error: 'not_your_order' });
     const pi = run('INSERT INTO proofs(item_id,type,value,file,by_role,created_at) VALUES(?,?,?,?,?,?)', id, b.type, b.value || null, b.file || null, role, now());
     const it = q1('SELECT * FROM items WHERE id=?', id);
-    sysMsg(`#${id}: ${role === 'agent' ? 'agent' : 'Dr. Mahmoud'} uploaded ${LABEL_EN[b.type] || b.type}.`, id, `#${id}: ${role === 'agent' ? 'الوكيل' : 'د. محمود'} رفع ${LABEL_AR[b.type] || b.type}`);
-    if (role === 'agent') notify('owner', `#${id} ${it.title}: الوكيل رفع ${LABEL_AR[b.type] || b.type}`, id);
+    sysMsg(`#${id}: ${role === 'agent' ? user.name : 'Dr. Mahmoud'} uploaded ${LABEL_EN[b.type] || b.type}.`, id, `#${id}: ${role === 'agent' ? user.name : 'د. محمود'} رفع ${LABEL_AR[b.type] || b.type}`);
+    if (role === 'agent') notifyOwner(`#${id} ${it.title}: ${user.name} رفع ${LABEL_AR[b.type] || b.type}`, id);
     aiOnProof(id, Number(pi.lastInsertRowid));
-    return send(res, 200, itemView(it));
+    return send(res, 200, itemView(it, user));
   }
   if ((r = /^\/api\/items\/(\d+)\/status$/.exec(p)) && m === 'POST') {
     const id = Number(r[1]);
     const { to } = await json(req);
     const item = q1('SELECT * FROM items WHERE id=?', id);
-    if (!item || !FLOW.includes(to)) return send(res, 400, { error: 'bad_status' });
+    if (!item || !FLOW.includes(to) || !canSee(user, item)) return send(res, 400, { error: 'bad_status' });
+    if (!canAct(user, item)) return send(res, 403, { error: 'not_your_order' });
     if (OWNER_ONLY.has(to) && role !== 'owner') return send(res, 403, { error: 'owner_only' });
     if (FLOW.indexOf(to) !== FLOW.indexOf(item.status) + 1) return send(res, 409, { error: 'not_next_step' });
     const need = gate(item, to, proofsOf(id));
@@ -359,47 +498,56 @@ async function api(req, res, url, user) {
     run(`UPDATE items SET status=?, updated_at=?${STAMP[to] ? `, ${STAMP[to]}=?` : ''} WHERE id=?`, ...(STAMP[to] ? [to, now(), now(), id] : [to, now(), id]));
     if (to === 'bought' && item.unit_price_rmb != null) {
       const goods = item.unit_price_rmb * (item.qty || 1);
-      run('INSERT INTO ledger(kind,item_id,amount_rmb,note,by_role,created_at) VALUES(?,?,?,?,?,?)', 'expense', id, goods, 'purchase', role, now());
+      run('INSERT INTO ledger(kind,item_id,amount_rmb,note,by_role,agent_id,created_at) VALUES(?,?,?,?,?,?,?)', 'expense', id, goods, 'purchase', role, item.agent_id, now());
     }
     sysMsg(`#${id} ${item.title}: status → ${to}`, id, `#${id} ${item.title}: ${STATUS_AR[to]}`);
-    if (role === 'agent') notify('owner', `#${id} ${item.title}: ${STATUS_AR[to]}`, id);
-    return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id)));
+    if (role === 'agent') notifyOwner(`#${id} ${item.title}: ${STATUS_AR[to]} (${user.name})`, id);
+    return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id), user));
   }
 
   if ((r = /^\/api\/items\/(\d+)\/quote-request$/.exec(p)) && m === 'POST' && role === 'owner') {
     const id = Number(r[1]);
     const item = q1('SELECT * FROM items WHERE id=?', id);
     if (!item) return send(res, 404, { error: 'not_found' });
-    const text = String((await json(req)).request || '').slice(0, 2000).trim();
+    const qb = await json(req);
+    const text = String(qb.request || '').slice(0, 2000).trim();
+    if (item.status !== 'requested') return send(res, 409, { error: 'already_bought' });
+    // Which agents: the ones picked now, else the ones the request already went to
+    const to = qb.agent_ids && qb.agent_ids.length ? pickAgents(qb.agent_ids) : (invitedOf(id).length ? invitedOf(id) : pickAgents(null));
+    invite(id, to);
     run('UPDATE items SET spec_request=?, spec_request_en=NULL, quote_requested_at=?, updated_at=? WHERE id=?', text || null, now(), now(), id);
     if (text) bg('request-translate', async () => { const t = await ai.translate(text); if (t) run('UPDATE items SET spec_request_en=? WHERE id=?', t.english, id); });
-    if (text) {
-      const mi = run('INSERT INTO messages(by_role,kind,body,item_id,created_at) VALUES(?,?,?,?,?)', role, 'text', text, id, now());
-      aiOnMessage(Number(mi.lastInsertRowid), role, text);
+    for (const a of to) {
+      if (text) {
+        const mi = run('INSERT INTO messages(by_role,kind,body,item_id,agent_id,created_at) VALUES(?,?,?,?,?,?)', role, 'text', text, id, a, now());
+        aiOnMessage(Number(mi.lastInsertRowid), role, text, a, user);
+      }
+      sysMsg(`#${id} ${item.title}: Dr. Mahmoud asks for specifications and a price quote${text ? ' (see his message above)' : ''}. Open the item and press "Add offer". You can add more than one offer.`, id,
+        `#${id} ${item.title}: طلبت من ${agentName(a)} المواصفات وعرض السعر.`, a);
+      notify(a, `#${id}: specifications and price quote requested`, id);
     }
-    sysMsg(`#${id} ${item.title}: Dr. Mahmoud asks for specifications and a price quote${text ? ' (see his message above)' : ''}. Open the item and press "Add offer". You can add more than one offer.`, id,
-      `#${id} ${item.title}: طلبت من الوكيل المواصفات وعرض السعر.`);
-    notify('agent', `#${id}: specifications and price quote requested`, id);
-    return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id)));
+    return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id), user));
   }
   if ((r = /^\/api\/items\/(\d+)\/quotes$/.exec(p)) && m === 'POST') {
     const id = Number(r[1]);
     const item = q1('SELECT * FROM items WHERE id=?', id);
-    if (!item) return send(res, 404, { error: 'not_found' });
+    if (!item || !canSee(user, item)) return send(res, 404, { error: 'not_found' });
+    if (item.status !== 'requested') return send(res, 409, { error: 'already_bought' });
     const b = await json(req);
+    const qAgent = role === 'agent' ? user.id : (pickAgents(b.agent_id, item.agent_id)[0]);
     if (num(b.unit_price_rmb) == null || !String(b.specs || '').trim()) return send(res, 400, { error: 'missing', missing: ['specs', 'price'] });
-    const qi = run('INSERT INTO quotes(item_id,supplier_name,platform,link,specs,unit_price_rmb,moq,domestic_ship_rmb,lead_days,file,note,by_role,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
-      id, String(b.supplier_name || '').slice(0, 200), String(b.platform || '').slice(0, 40), String(b.link || '').slice(0, 1000), String(b.specs).slice(0, 4000),
+    const qi = run('INSERT INTO quotes(agent_id,item_id,supplier_name,platform,link,specs,unit_price_rmb,moq,domestic_ship_rmb,lead_days,file,note,by_role,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      qAgent, id, String(b.supplier_name || '').slice(0, 200), String(b.platform || '').slice(0, 40), String(b.link || '').slice(0, 1000), String(b.specs).slice(0, 4000),
       num(b.unit_price_rmb), num(b.moq), num(b.domestic_ship_rmb), num(b.lead_days), b.file || null, String(b.note || '').slice(0, 1000), role, now());
     const qid = Number(qi.lastInsertRowid);
     const n = quotesOf(id).length;
-    sysMsg(`#${id} ${item.title}: offer ${n} added (¥${b.unit_price_rmb}). Waiting for Dr. Mahmoud's approval.`, id, `#${id} ${item.title}: وصل عرض سعر رقم ${n} (¥${b.unit_price_rmb}). افتح المنتج ووافق أو ارفض.`);
-    if (role === 'agent') notify('owner', `#${id} ${item.title}: عرض سعر جديد ¥${b.unit_price_rmb}`, id);
+    sysMsg(`#${id} ${item.title}: your offer was sent (¥${b.unit_price_rmb}). Waiting for Dr. Mahmoud's approval.`, id, `#${id} ${item.title}: وصل عرض سعر رقم ${n} من ${agentName(qAgent)} (¥${b.unit_price_rmb}). افتح المنتج ووافق أو ارفض.`, qAgent);
+    if (role === 'agent') notifyOwner(`#${id} ${item.title}: عرض سعر جديد من ${user.name} ¥${b.unit_price_rmb}`, id);
     bg('quote-translate', async () => {
       const t = await ai.translate(String(b.specs) + (b.note ? '\n' + b.note : ''));
       if (t) run('UPDATE quotes SET specs_ar=? WHERE id=?', t.arabic, qid);
     });
-    return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id)));
+    return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id), user));
   }
   if ((r = /^\/api\/quotes\/(\d+)\/decide$/.exec(p)) && m === 'POST' && role === 'owner') {
     const quote = q1('SELECT * FROM quotes WHERE id=?', Number(r[1]));
@@ -411,6 +559,13 @@ async function api(req, res, url, user) {
       if (item.status !== 'requested') return send(res, 409, { error: 'already_bought' });
       run("UPDATE quotes SET status='not_chosen', decided_at=? WHERE item_id=? AND status IN ('offered','approved') AND id!=?", now(), item.id, quote.id);
       run("UPDATE quotes SET status='approved', decision_note=?, decided_at=? WHERE id=?", note || null, now(), quote.id);
+      if (quote.agent_id) invite(item.id, [quote.agent_id]);
+      syncAssign(item.id);
+      // Tell the other agents that this order went elsewhere
+      for (const a of invitedOf(item.id).filter(a => a !== quote.agent_id)) {
+        sysMsg(`#${item.id} ${item.title}: Dr. Mahmoud chose another offer for this item. Thank you for your offer.`, item.id, `#${item.id} ${item.title}: اتبلغ ${agentName(a)} إن عرض تاني اتختار.`, a);
+        notify(a, `#${item.id}: another offer was chosen`, item.id);
+      }
       let supplierId = item.supplier_id;
       if (quote.supplier_name || quote.link) {
         const si = run('INSERT INTO suppliers(name,platform,link,contact,created_at) VALUES(?,?,?,?,?)', quote.supplier_name || '', quote.platform || '', quote.link || '', '', now());
@@ -418,53 +573,59 @@ async function api(req, res, url, user) {
         if (quote.link) run('INSERT INTO proofs(item_id,type,value,by_role,created_at) VALUES(?,?,?,?,?)', item.id, 'store_link', quote.link, 'agent', now());
       }
       run('UPDATE items SET unit_price_rmb=?, domestic_ship_rmb=COALESCE(?, domestic_ship_rmb), supplier_id=?, updated_at=? WHERE id=?', quote.unit_price_rmb, quote.domestic_ship_rmb, supplierId, now(), item.id);
-      sysMsg(`#${item.id} ${item.title}: Dr. Mahmoud APPROVED offer ${n} (¥${quote.unit_price_rmb}). Please buy it and upload the payment receipt.${note ? ' Note: ' + note : ''}`, item.id, `#${item.id} ${item.title}: وافقت على العرض ${n} (¥${quote.unit_price_rmb}). الوكيل يشتري ويرفع إيصال الدفع.`);
-      notify('agent', `#${item.id}: offer ${n} approved. Please buy it.`, item.id);
+      sysMsg(`#${item.id} ${item.title}: Dr. Mahmoud APPROVED your offer (¥${quote.unit_price_rmb}). Please buy it and upload the payment receipt.${note ? ' Note: ' + note : ''}`, item.id, `#${item.id} ${item.title}: وافقت على عرض ${agentName(quote.agent_id)} (¥${quote.unit_price_rmb}). هو اللي هيشتري ويرفع إيصال الدفع.`, quote.agent_id);
+      notify(quote.agent_id, `#${item.id}: your offer was approved. Please buy it.`, item.id);
     } else if (action === 'reject') {
       run("UPDATE quotes SET status='rejected', decision_note=?, decided_at=? WHERE id=?", note || null, now(), quote.id);
-      sysMsg(`#${item.id} ${item.title}: Dr. Mahmoud rejected offer ${n}.${note ? ' Reason: ' + note : ''} Please send another offer.`, item.id, `#${item.id} ${item.title}: رفضت العرض ${n}.`);
-      notify('agent', `#${item.id}: offer ${n} rejected`, item.id);
+      sysMsg(`#${item.id} ${item.title}: Dr. Mahmoud rejected your offer (¥${quote.unit_price_rmb}).${note ? ' Reason: ' + note : ''} You can send another offer.`, item.id, `#${item.id} ${item.title}: رفضت عرض ${agentName(quote.agent_id)} (¥${quote.unit_price_rmb}).`, quote.agent_id);
+      notify(quote.agent_id, `#${item.id}: offer rejected`, item.id);
     } else return send(res, 400, { error: 'bad_action' });
-    return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', item.id)));
+    return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', item.id), user));
   }
 
   if (p === '/api/suppliers' && m === 'GET') {
     const sups = q('SELECT * FROM suppliers ORDER BY id DESC');
     return send(res, 200, sups.map(s => {
-      const its = q('SELECT * FROM items WHERE supplier_id=?', s.id);
+      const its = q('SELECT * FROM items WHERE supplier_id=?', s.id).filter(i => role === 'owner' || i.agent_id === user.id);
+      if (!its.length && role !== 'owner') return null;
       const rated = its.filter(i => i.rating);
       const score = rated.length ? rated.reduce((a, i) => a + ({ good: 10, ok: 6, bad: 2 }[i.rating] || 5), 0) / rated.length : null;
       const domesticDays = its.filter(i => i.domestic_at && i.warehouse_at).map(i => (Date.parse(i.warehouse_at) - Date.parse(i.domestic_at)) / 86400000);
       const avgDays = domesticDays.length ? domesticDays.reduce((a, b) => a + b, 0) / domesticDays.length : null;
-      return { ...s, orders: its.length, bad: its.filter(i => i.rating === 'bad').length, score, avg_domestic_days: avgDays, warn: (score != null && score < 6) || its.filter(i => i.rating === 'bad').length >= 2 };
-    }));
+      return { ...s, orders: its.length, bad: its.filter(i => i.rating === 'bad').length, score, avg_domestic_days: avgDays, warn: (score != null && score < 6) || its.filter(i => i.rating === 'bad').length >= 2,
+        agents: role === 'owner' ? [...new Set(its.map(i => i.agent_id).filter(Boolean))].map(agentName) : undefined };
+    }).filter(Boolean));
   }
 
   if (p === '/api/ledger' && m === 'GET') {
-    const rows = q('SELECT l.*, i.title FROM ledger l LEFT JOIN items i ON i.id=l.item_id ORDER BY l.id DESC');
-    const c = Number(getSetting('commission', '0.05'));
+    // Each agent has their own account
+    const ag = convo(url.searchParams.get('agent'));
+    const rows = q('SELECT l.*, i.title FROM ledger l LEFT JOIN items i ON i.id=l.item_id WHERE l.agent_id=? ORDER BY l.id DESC', ag);
+    const c = commissionFor(ag);
     const sent = rows.filter(x => x.kind === 'transfer_in').reduce((a, x) => a + x.amount_rmb, 0);
     const spent = rows.filter(x => x.kind === 'expense').reduce((a, x) => a + x.amount_rmb, 0);
     const commission = spent * c;
-    const unproven = q("SELECT i.id, i.title FROM items i WHERE i.status!='requested' AND NOT EXISTS (SELECT 1 FROM proofs p WHERE p.item_id=i.id AND p.type='payment')");
-    return send(res, 200, { rows, sent, spent, commission, balance: sent - spent - commission, unproven });
+    const unproven = q("SELECT i.id, i.title FROM items i WHERE i.agent_id=? AND i.status!='requested' AND NOT EXISTS (SELECT 1 FROM proofs p WHERE p.item_id=i.id AND p.type='payment')", ag);
+    return send(res, 200, { agent_id: ag, agent_name: agentName(ag), commission_rate: c, rows, sent, spent, commission, balance: sent - spent - commission, unproven });
   }
   if (p === '/api/ledger' && m === 'POST') {
     const b = await json(req);
     const kind = role === 'owner' && b.kind === 'transfer_in' ? 'transfer_in' : 'expense';
-    run('INSERT INTO ledger(kind,item_id,amount_rmb,note,file,by_role,created_at) VALUES(?,?,?,?,?,?,?)', kind, b.item_id || null, Number(b.amount_rmb) || 0, b.note || '', b.file || null, role, now());
+    let ag = convo(b.agent_id);
+    if (b.item_id) { const it = q1('SELECT * FROM items WHERE id=?', b.item_id); if (!it || !canAct(user, it)) return send(res, 403, { error: 'not_your_order' }); ag = it.agent_id || ag; }
+    run('INSERT INTO ledger(kind,item_id,amount_rmb,note,file,by_role,agent_id,created_at) VALUES(?,?,?,?,?,?,?,?)', kind, b.item_id || null, Number(b.amount_rmb) || 0, b.note || '', b.file || null, role, ag, now());
     if (kind === 'expense' && b.item_id && b.note === 'domestic shipping') run('UPDATE items SET domestic_ship_rmb=COALESCE(domestic_ship_rmb,0)+? WHERE id=?', Number(b.amount_rmb) || 0, b.item_id);
     return send(res, 200, { ok: true });
   }
 
-  if (p === '/api/notifications' && m === 'GET') return send(res, 200, q('SELECT * FROM notifications WHERE role=? ORDER BY id DESC LIMIT 100', role));
-  if (p === '/api/notifications/read' && m === 'POST') { run('UPDATE notifications SET read=1 WHERE role=?', role); return send(res, 200, {}); }
+  if (p === '/api/notifications' && m === 'GET') return send(res, 200, q('SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 100', user.id));
+  if (p === '/api/notifications/read' && m === 'POST') { run('UPDATE notifications SET read=1 WHERE user_id=?', user.id); return send(res, 200, {}); }
 
-  if (p === '/api/report' && m === 'GET') {
+  if (p === '/api/report' && m === 'GET' && role === 'owner') {
     const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
     const items = q('SELECT * FROM items');
     const spentWeek = q1("SELECT COALESCE(SUM(amount_rmb),0) s FROM ledger WHERE kind='expense' AND created_at>=?", weekAgo).s;
-    const attention = items.map(itemView).filter(i => i.missing.length && !['arrived', 'rated'].includes(i.status)).map(i => ({ id: i.id, title: i.title, missing: i.missing, status: i.status }));
+    const attention = items.map(i => itemView(i)).filter(i => i.missing.length && !['arrived', 'rated'].includes(i.status)).map(i => ({ id: i.id, title: i.title, missing: i.missing, status: i.status }));
     const ready = items.filter(i => i.status === 'qc_ok').map(i => ({ id: i.id, title: i.title }));
     const soon = items.filter(i => ['bought', 'domestic', 'warehouse', 'photos'].includes(i.status)).map(i => ({ id: i.id, title: i.title, status: i.status }));
     return send(res, 200, {
@@ -472,7 +633,16 @@ async function api(req, res, url, user) {
       to_warehouse_this_week: items.filter(i => i.warehouse_at && i.warehouse_at >= weekAgo).length,
       spent_week_rmb: spentWeek, commission_week_rmb: spentWeek * Number(getSetting('commission', '0.05')),
       counts: Object.fromEntries(FLOW.map(s => [s, items.filter(i => i.status === s).length])),
-      attention, consolidation: ready.length >= 2 || (ready.length >= 1 && soon.length) ? { ready, soon } : null
+      attention, consolidation: ready.length >= 2 || (ready.length >= 1 && soon.length) ? { ready, soon } : null,
+      per_agent: agentList().map(a => {
+        const mine = items.filter(i => i.agent_id === a.id);
+        const qs = q('SELECT * FROM quotes WHERE agent_id=?', a.id);
+        const spent = q1("SELECT COALESCE(SUM(amount_rmb),0) s FROM ledger WHERE kind='expense' AND agent_id=?", a.id).s;
+        const rated = mine.filter(i => i.rating);
+        return { id: a.id, name: a.name, active: a.active, commission: commissionFor(a.id), open: mine.filter(i => !['arrived', 'rated'].includes(i.status)).length,
+          offers: qs.length, approved: qs.filter(x => x.status === 'approved').length, spent_rmb: spent,
+          rating: rated.length ? rated.reduce((s, i) => s + ({ good: 10, ok: 6, bad: 2 }[i.rating] || 5), 0) / rated.length : null };
+      })
     });
   }
 
@@ -480,6 +650,7 @@ async function api(req, res, url, user) {
     const b = await json(req);
     if (b.egp_per_rmb != null) setSetting('egp_per_rmb', Number(b.egp_per_rmb));
     if (b.commission != null) setSetting('commission', Number(b.commission));
+    if (b.commission_pct != null && b.commission_pct !== '') setSetting('commission', Number(b.commission_pct) / 100);
     return send(res, 200, { ok: true });
   }
   if (p === '/api/reminders/run' && m === 'POST' && role === 'owner') return send(res, 200, runReminders());
