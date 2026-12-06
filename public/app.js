@@ -47,10 +47,21 @@ function curAgent() {
   let v = null; try { v = Number(localStorage.getItem('agent')); } catch { /* private mode */ }
   return ids.includes(v) ? v : ids[0];
 }
+// Presence: online if the agent used the app in the last 70 seconds (the app pings every 30 s while open)
+const ONLINE_MS = 70000;
+function presenceText(lastSeen, nowIso) {
+  if (!lastSeen) return { on: false, text: T.neverSeen };
+  const ms = Date.parse(nowIso || new Date().toISOString()) - Date.parse(lastSeen);
+  if (ms < ONLINE_MS) return { on: true, text: T.onlineNow };
+  const min = Math.round(ms / 60000), hr = Math.round(ms / 3600000), day = Math.round(ms / 86400000);
+  const ago = min < 60 ? fmt(Math.max(min, 1)) + ' ' + T.minutes : hr < 24 ? fmt(hr) + ' ' + T.hours : fmt(day) + ' ' + T.days;
+  return { on: false, text: T.lastSeen + ' ' + ago };
+}
+const presenceDot = (on) => h('span', { class: 'pdot' + (on ? ' on' : '') });
 function setAgent(id) { try { localStorage.setItem('agent', id); } catch { /* private mode */ } }
 function agentChips(cur, onPick) {
   if (!MULTI()) return null;
-  return h('div', { class: 'chips' }, AGENTS().map(a => h('button', { class: 'chip' + (a.id === cur ? ' on' : ''), onclick: () => { setAgent(a.id); onPick(a.id); } }, '👤 ' + a.name)));
+  return h('div', { class: 'chips' }, AGENTS().map(a => h('button', { class: 'chip' + (a.id === cur ? ' on' : ''), 'data-agent': a.id, onclick: () => { setAgent(a.id); onPick(a.id); } }, presenceDot(presenceText(a.last_seen).on), ' ' + a.name)));
 }
 // Checkboxes to pick one or more agents; returns [element, () => selected ids]
 function agentPicker(checked, label) {
@@ -72,6 +83,9 @@ async function boot() {
   try { ME = await api('/api/me'); } catch { ME = null; }
   render();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+  // Heartbeat while the app is open and visible, so the other side sees "online"
+  setInterval(() => { if (ME && document.visibilityState === 'visible') api('/api/ping').catch(() => {}); }, 30000);
+  document.addEventListener('visibilitychange', () => { if (ME && document.visibilityState === 'visible') api('/api/ping').catch(() => {}); });
 }
 
 function shell(title, sub, body, extra) {
@@ -145,7 +159,19 @@ async function renderChat() {
     h('button', { class: 'btn', 'aria-label': T.photo, onclick: () => pickFile('image/*', async (f) => { const file = await upload(f); await api('/api/messages', { method: 'POST', body: { file, body: '', agent_id: ag } }); await poll(); }) }, '📷'),
     ME.role === 'owner' ? h('button', { class: 'btn', onclick: () => newItemDialog(ag) }, '+ ' + T.newItem) : null,
     h('span', { class: 'grow' }), h('button', { class: 'btn primary', style: 'min-width:96px', onclick: sendText }, T.send)));
-  shell(T.tabs.chat, ME.role === 'owner' ? agentNameOf(ag) + ' + ' + T.owner : 'Dr. Mahmoud', [agentChips(ag, () => render()), list, h('div', { style: 'height:150px' })], composer);
+  const presence = h('div', { class: 'presence' });
+  shell(T.tabs.chat, ME.role === 'owner' ? agentNameOf(ag) + ' + ' + T.owner : 'Dr. Mahmoud', [agentChips(ag, () => render()), presence, list, h('div', { style: 'height:150px' })], composer);
+  const showPresence = async () => {
+    try {
+      const P = await api('/api/presence');
+      const me = ME.role === 'owner' ? P.people.find(x => x.id === ag) : P.people[0];
+      const pr = presenceText(me && me.last_seen, P.now);
+      presence.replaceChildren(presenceDot(pr.on), ' ' + (ME.role === 'owner' ? agentNameOf(ag) : 'Dr. Mahmoud') + ': ' + pr.text);
+      for (const x of P.people) { const c = document.querySelector(`.chip[data-agent="${x.id}"] .pdot`); if (c) c.classList.toggle('on', presenceText(x.last_seen, P.now).on); }
+    } catch { /* offline */ }
+  };
+  showPresence();
+  let tick = 0;
   async function poll() {
     // Re-read the last few messages too, so translations that arrive later replace the original text
     const msgs = await api('/api/messages?after=' + Math.max(0, LAST_MSG - 15) + (ag ? '&agent=' + ag : ''));
@@ -170,7 +196,7 @@ async function renderChat() {
     if (added) window.scrollTo(0, document.body.scrollHeight);
   }
   await poll();
-  POLL = setInterval(poll, 4000);
+  POLL = setInterval(() => { poll(); if (++tick % 4 === 0) showPresence(); }, 4000);
 }
 
 function newItemDialog(ag) {
@@ -475,7 +501,7 @@ function agentsCard() {
   };
   return h('div', { class: 'card' }, h('b', {}, T.agents),
     (ME.agents || []).map(a => h('div', { class: 'row between', style: 'gap:8px;' + (a.active ? '' : 'opacity:.55') },
-      h('div', { class: 'grow' }, h('b', {}, a.name), h('div', { class: 'muted' }, T.commission + ' ' + fmtPct(a.commission) + '%' + (a.active ? '' : ' · ' + T.inactive))),
+      h('div', { class: 'grow' }, h('b', {}, presenceDot(presenceText(a.last_seen).on), ' ', a.name), h('div', { class: 'muted' }, T.commission + ' ' + fmtPct(a.commission) + '%' + (a.active ? '' : ' · ' + T.inactive)), h('div', { class: 'muted' }, presenceText(a.last_seen).text)),
       h('button', { class: 'btn small', onclick: () => dialog(a) }, T.edit),
       h('button', { class: 'btn small', onclick: async () => { try { await api('/api/agents/' + a.id, { method: 'PATCH', body: { active: !a.active } }); reload(); } catch (e) { alertBox(T.agentErr[e.message] || e.message); } } }, a.active ? T.stop : T.activate))),
     h('button', { class: 'btn primary', onclick: () => dialog(null) }, '+ ' + T.addAgent));

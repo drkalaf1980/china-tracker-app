@@ -49,7 +49,7 @@ if (/role TEXT UNIQUE/.test((q1sql("SELECT sql FROM sqlite_master WHERE name='us
     DROP TABLE users; ALTER TABLE users_v2 RENAME TO users; COMMIT;`);
 }
 // Columns added after the first release
-for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTEGER'], ['ledger', 'agent_id INTEGER'], ['quotes', 'agent_id INTEGER'], ['notifications', 'user_id INTEGER'], ['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT']]) {
+for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTEGER'], ['ledger', 'agent_id INTEGER'], ['quotes', 'agent_id INTEGER'], ['notifications', 'user_id INTEGER'], ['users', 'last_seen TEXT'], ['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT']]) {
   try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${c}`); } catch { /* already there */ }
 }
 const now = () => new Date().toISOString();
@@ -78,7 +78,7 @@ ensureUser('owner', process.env.OWNER_NAME || 'Dr. Mahmoud', process.env.OWNER_P
   if (pin) setSetting('agent_env_pin', hashPin(pin));
 })(process.env.AGENT_PIN);
 const OWNER_ID = () => (q1("SELECT id FROM users WHERE role='owner' ORDER BY id LIMIT 1") || {}).id;
-const agentList = () => q("SELECT id,name,commission,active FROM users WHERE role='agent' ORDER BY id");
+const agentList = () => q("SELECT id,name,commission,active,last_seen FROM users WHERE role='agent' ORDER BY id");
 const activeAgents = () => agentList().filter(a => a.active);
 const agentById = (id) => id ? q1("SELECT id,name,commission,active FROM users WHERE role='agent' AND id=?", id) : null;
 const agentName = (id) => (agentById(id) || {}).name || 'Agent';
@@ -101,7 +101,11 @@ ensureUser('agent', process.env.AGENT_NAME || 'Agent', process.env.AGENT_PIN);
 function userFrom(req) {
   const m = /(?:^|;\s*)tok=([a-f0-9]+)/.exec(req.headers.cookie || '');
   const tok = m ? m[1] : (req.headers['x-token'] || '');
-  return tok ? q1('SELECT id,role,name FROM users WHERE token=? AND active=1', tok) : null;
+  const u = tok ? q1('SELECT id,role,name,last_seen FROM users WHERE token=? AND active=1', tok) : null;
+  // Presence: remember when each person last used the app (written at most every 20 seconds)
+  if (u && (!u.last_seen || Date.now() - Date.parse(u.last_seen) > 20000)) run('UPDATE users SET last_seen=? WHERE id=?', now(), u.id);
+  if (u) delete u.last_seen;
+  return u;
 }
 
 // ---------- workflow ----------
@@ -417,6 +421,11 @@ async function api(req, res, url, user) {
       run('UPDATE users SET active=?, token=CASE WHEN ?=0 THEN NULL ELSE token END WHERE id=?', b.active ? 1 : 0, b.active ? 1 : 0, a.id);
     }
     return send(res, 200, { agents: agentList().map(x => ({ ...x, commission: commissionFor(x.id) })) });
+  }
+  if (p === '/api/ping') return send(res, 200, { ok: true });
+  if (p === '/api/presence' && m === 'GET') {
+    const rows = role === 'owner' ? agentList().map(a => ({ id: a.id, last_seen: a.last_seen })) : q("SELECT id,last_seen FROM users WHERE role='owner'");
+    return send(res, 200, { now: now(), people: rows });
   }
   if (p === '/api/logout' && m === 'POST') { run('UPDATE users SET token=NULL WHERE id=?', user.id); return send(res, 200, {}, { 'set-cookie': 'tok=; Path=/; Max-Age=0' }); }
 
