@@ -10,6 +10,7 @@ APP_DIR=/opt/china-tracker
 DATA_DIR=/var/lib/china-tracker
 SRC_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 CADDY_VERSION=2.8.4
+UPDATE_REPO="${UPDATE_REPO:-drkalaf1980/china-tracker-app}"
 # sudo on RHEL-family systems leaves /usr/local/bin out of PATH
 export PATH=/usr/local/bin:/usr/local/sbin:$PATH
 [ "$(id -u)" = 0 ] || { echo "Run with sudo"; exit 1; }
@@ -65,6 +66,8 @@ NOLOGIN=$(command -v nologin || echo /sbin/nologin)
 id -u tracker >/dev/null 2>&1 || useradd --system --home-dir "$DATA_DIR" --shell "$NOLOGIN" tracker
 mkdir -p "$APP_DIR" "$DATA_DIR"
 cp -r "$SRC_DIR/server.js" "$SRC_DIR/ai.js" "$SRC_DIR/package.json" "$SRC_DIR/package-lock.json" "$SRC_DIR/public" "$APP_DIR/"
+if [ -f "$SRC_DIR/VERSION" ]; then cp "$SRC_DIR/VERSION" "$APP_DIR/VERSION"; else rm -f "$APP_DIR/VERSION"; fi
+echo "$DOMAIN" > /etc/china-tracker.domain
 (cd "$APP_DIR" && npm ci --omit=dev --no-audit --no-fund)
 chown -R tracker:tracker "$DATA_DIR"
 
@@ -152,6 +155,55 @@ EOF
     ufw allow 80/tcp && ufw allow 443/tcp
   fi
 fi
+
+echo "==> In-app update button"
+# The app (user tracker) cannot run anything as root. It only creates the file update-request;
+# a root systemd path unit sees it and runs this fixed script, which installs the latest main
+# branch from GitHub with this same installer (data, settings and PINs are kept).
+cat > /usr/local/bin/china-tracker-update <<'UPD'
+#!/usr/bin/env bash
+set -uo pipefail
+export PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+D=/var/lib/china-tracker
+rm -f "$D/update-request"
+echo running > "$D/update-state"
+exec > "$D/update.log" 2>&1
+echo "Update started $(date -Is)"
+REPO=__REPO__
+DOMAIN=$(cat /etc/china-tracker.domain 2>/dev/null)
+[ -n "$DOMAIN" ] || { echo "No domain saved"; echo failed > "$D/update-state"; exit 1; }
+SHA=$(curl -fsSL --retry 3 -H 'Accept: application/vnd.github.sha' "https://api.github.com/repos/$REPO/commits/main") || SHA=""
+REF=${SHA:-main}
+WORK=$(mktemp -d)
+if curl -fsSL --retry 3 "https://github.com/$REPO/archive/$REF.tar.gz" | tar -xz -C "$WORK" --strip-components=1; then
+  [ -n "$SHA" ] && echo "$SHA" > "$WORK/VERSION"
+  if (cd "$WORK" && bash deploy/install.sh "$DOMAIN" < /dev/null); then echo ok > "$D/update-state"; echo "UPDATE_OK"; else echo failed > "$D/update-state"; fi
+else
+  echo "Download failed"; echo failed > "$D/update-state"
+fi
+rm -rf "$WORK"
+UPD
+sed -i "s|__REPO__|$UPDATE_REPO|" /usr/local/bin/china-tracker-update
+chmod 755 /usr/local/bin/china-tracker-update
+cat > /etc/systemd/system/china-tracker-update.service <<EOF
+[Unit]
+Description=Update the China tracker from GitHub (started from the app)
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/china-tracker-update
+TimeoutStartSec=1200
+EOF
+cat > /etc/systemd/system/china-tracker-update.path <<EOF
+[Unit]
+Description=Watch for an update request from the China tracker app
+[Path]
+PathExists=$DATA_DIR/update-request
+Unit=china-tracker-update.service
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now china-tracker-update.path
 
 echo "==> Daily backup of the data folder (kept 14 days)"
 cat > /usr/local/bin/china-tracker-backup <<EOF

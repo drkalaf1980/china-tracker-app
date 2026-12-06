@@ -58,7 +58,13 @@ fi
 
 echo "==> Downloading the app"
 rm -rf "$SRC"; mkdir -p "$SRC"
+SHA=""
+if [ "$REPO_TARBALL" = "https://github.com/drkalaf1980/china-tracker-app/archive/refs/heads/main.tar.gz" ]; then
+  SHA=$(curl -fsSL -H 'Accept: application/vnd.github.sha' https://api.github.com/repos/drkalaf1980/china-tracker-app/commits/main 2>/dev/null) || SHA=""
+  [ -n "$SHA" ] && REPO_TARBALL="https://github.com/drkalaf1980/china-tracker-app/archive/$SHA.tar.gz"
+fi
 curl -fsSL "$REPO_TARBALL" | tar -xz -C "$SRC" --strip-components=1
+[ -n "$SHA" ] && echo "$SHA" > "$SRC/VERSION"
 
 : > "$LOG"
 systemctl reset-failed "$UNIT" 2>/dev/null || true

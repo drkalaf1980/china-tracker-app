@@ -447,6 +447,7 @@ async function renderReport() {
       h('div', { class: 'cmp' }, h('table', {}, h('thead', {}, h('tr', {}, [T.agent, T.openOrders, T.offersN, T.approvedN, T.spent, T.score].map(x => h('th', {}, x)))),
         h('tbody', {}, R.per_agent.filter(a => a.active).map(a => h('tr', {}, h('td', {}, a.name), h('td', {}, fmt(a.open)), h('td', {}, fmt(a.offers)), h('td', {}, fmt(a.approved)), h('td', {}, fmt(a.spent_rmb) + ' ¥'), h('td', {}, a.rating == null ? '—' : fmt(a.rating, 1)))))))) : null,
     agentsCard(),
+    updateCard(),
     h('div', { class: 'card' }, h('b', {}, T.settings), h('label', { for: 'r-rate' }, T.rate, rate),
       h('button', { class: 'btn primary', onclick: async () => { await api('/api/settings', { method: 'POST', body: { egp_per_rmb: rate.value } }); ME = await api('/api/me'); renderReport(); } }, T.save))
   ]);
@@ -478,6 +479,37 @@ function agentsCard() {
       h('button', { class: 'btn small', onclick: () => dialog(a) }, T.edit),
       h('button', { class: 'btn small', onclick: async () => { try { await api('/api/agents/' + a.id, { method: 'PATCH', body: { active: !a.active } }); reload(); } catch (e) { alertBox(T.agentErr[e.message] || e.message); } } }, a.active ? T.stop : T.activate))),
     h('button', { class: 'btn primary', onclick: () => dialog(null) }, '+ ' + T.addAgent));
+}
+// "Update the app" button: no terminal needed after the first install
+function updateCard() {
+  const box = h('div', { class: 'card' }, h('b', {}, T.updTitle), h('div', { class: 'muted' }, '…'));
+  let timer = null, sawRunning = false;
+  const draw = (u, err) => {
+    if (!box.isConnected && timer) { clearInterval(timer); return; }
+    const running = u && (u.state === 'running' || u.requested);
+    if (running) sawRunning = true;
+    const status = err ? (sawRunning ? T.updRestarting : T.updOffline)
+      : !u.installed ? T.updNotInstalled
+      : running ? T.updRunning
+      : sawRunning && u.state === 'ok' ? T.updDone
+      : u.state === 'failed' && sawRunning ? T.updFailed
+      : u.available ? T.updAvailable : T.updLatest;
+    const done = !err && sawRunning && u.state === 'ok';
+    box.replaceChildren(...[h('b', {}, T.updTitle),
+      h('div', {}, status),
+      u && u.version ? h('div', { class: 'muted', dir: 'ltr' }, 'v ' + u.version.slice(0, 7) + (u.latest && u.available ? ' → ' + u.latest.slice(0, 7) : '')) : null,
+      done ? h('button', { class: 'btn primary', onclick: () => location.reload() }, T.updReload)
+        : u && u.installed && !running && !err ? h('button', { class: 'btn' + (u.available ? ' primary' : ''), onclick: start }, T.updNow) : null,
+      u && u.log && (running || u.state === 'failed') ? h('details', {}, h('summary', { class: 'muted' }, T.updLog), h('pre', { dir: 'ltr', style: 'white-space:pre-wrap;font-size:11px;max-height:220px;overflow:auto' }, u.log)) : null].filter(Boolean));
+    if (done || (!running && !err && sawRunning)) { clearInterval(timer); timer = null; }
+  };
+  const load = async () => { try { draw(await api('/api/update')); } catch (e) { draw(null, e); } };
+  const start = async () => {
+    try { await api('/api/update', { method: 'POST' }); sawRunning = true; } catch (e) { /* already running */ }
+    load(); clearInterval(timer); timer = setInterval(load, 4000);
+  };
+  load();
+  return box;
 }
 const fmtPct = (x) => x == null ? '' : String(Math.round(x * 1000) / 10);
 function alertBox(text) { const md = modal(h('div', {}, text), h('button', { class: 'btn primary', onclick: () => md.remove() }, 'OK')); }

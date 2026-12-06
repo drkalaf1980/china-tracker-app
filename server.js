@@ -316,6 +316,30 @@ function aiOnProof(itemId, proofId) {
   });
 }
 
+// ---------- in-app update ----------
+const UPDATE_REPO = process.env.UPDATE_REPO || 'drkalaf1980/china-tracker-app';
+const readText = (f) => { try { return fs.readFileSync(f, 'utf8').trim(); } catch { return ''; } };
+let LATEST = { at: 0, sha: null };
+async function latestSha() {
+  if (Date.now() - LATEST.at < 10 * 60 * 1000) return LATEST.sha;
+  try {
+    const r = await fetch(`https://api.github.com/repos/${UPDATE_REPO}/commits/main`, { headers: { accept: 'application/vnd.github.sha', 'user-agent': 'china-tracker' }, signal: AbortSignal.timeout(5000) });
+    LATEST = { at: Date.now(), sha: r.ok ? (await r.text()).trim() : LATEST.sha };
+  } catch { LATEST.at = Date.now(); }
+  return LATEST.sha;
+}
+async function updateInfo() {
+  const version = readText(path.join(__dirname, 'VERSION')) || null;
+  const latest = await latestSha();
+  const log = readText(path.join(DATA_DIR, 'update.log')).split('\n').slice(-25).join('\n');
+  return {
+    installed: fs.existsSync('/usr/local/bin/china-tracker-update'),
+    version, latest, available: !!(latest && latest !== version),
+    state: readText(path.join(DATA_DIR, 'update-state')) || null,
+    requested: fs.existsSync(path.join(DATA_DIR, 'update-request')), log
+  };
+}
+
 // ---------- http helpers ----------
 function send(res, code, obj, headers = {}) {
   const body = JSON.stringify(obj);
@@ -654,6 +678,16 @@ async function api(req, res, url, user) {
     return send(res, 200, { ok: true });
   }
   if (p === '/api/reminders/run' && m === 'POST' && role === 'owner') return send(res, 200, runReminders());
+
+  // ---- in-app update (owner): the app only drops a request file; a root systemd unit does the work ----
+  if (p === '/api/update' && m === 'GET' && role === 'owner') return send(res, 200, await updateInfo());
+  if (p === '/api/update' && m === 'POST' && role === 'owner') {
+    const info = await updateInfo();
+    if (!info.installed) return send(res, 409, { error: 'not_installed' });
+    if (info.state === 'running' || info.requested) return send(res, 409, { error: 'running' });
+    fs.writeFileSync(path.join(DATA_DIR, 'update-request'), now());
+    return send(res, 200, { ok: true });
+  }
 
   return send(res, 404, { error: 'no_route' });
 }
