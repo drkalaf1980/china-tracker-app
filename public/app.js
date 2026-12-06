@@ -134,14 +134,18 @@ async function renderChat() {
   const list = h('div', { class: 'chat' });
   const shown = new Map();
   LAST_MSG = 0;
-  const input = h('input', { placeholder: ME.ai ? T.typeMsgAi : T.typeMsg, 'aria-label': T.typeMsg, class: 'grow' });
-  const sendText = async () => { if (!input.value.trim()) return; await api('/api/messages', { method: 'POST', body: { body: input.value, agent_id: ag } }); input.value = ''; await poll(); };
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') sendText(); });
-  const composer = h('div', { class: 'composer' },
+  // Big, full-width box that grows with the text (up to about 6 lines)
+  const input = h('textarea', { placeholder: ME.ai ? T.typeMsgAi : T.typeMsg, 'aria-label': T.typeMsg, rows: 2, dir: 'auto', class: 'msgbox' });
+  const grow = () => { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 170) + 'px'; };
+  input.addEventListener('input', grow);
+  const sendText = async () => { if (!input.value.trim()) return; await api('/api/messages', { method: 'POST', body: { body: input.value, agent_id: ag } }); input.value = ''; grow(); await poll(); };
+  // Enter sends on a computer; on a phone Enter makes a new line and the Send button sends
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && matchMedia('(pointer:fine)').matches) { e.preventDefault(); sendText(); } });
+  const composer = h('div', { class: 'composer' }, input, h('div', { class: 'row' },
     h('button', { class: 'btn', 'aria-label': T.photo, onclick: () => pickFile('image/*', async (f) => { const file = await upload(f); await api('/api/messages', { method: 'POST', body: { file, body: '', agent_id: ag } }); await poll(); }) }, '📷'),
     ME.role === 'owner' ? h('button', { class: 'btn', onclick: () => newItemDialog(ag) }, '+ ' + T.newItem) : null,
-    input, h('button', { class: 'btn primary', onclick: sendText }, T.send));
-  shell(T.tabs.chat, ME.role === 'owner' ? agentNameOf(ag) + ' + ' + T.owner : 'Dr. Mahmoud', [agentChips(ag, () => render()), list, h('div', { style: 'height:60px' })], composer);
+    h('span', { class: 'grow' }), h('button', { class: 'btn primary', style: 'min-width:96px', onclick: sendText }, T.send)));
+  shell(T.tabs.chat, ME.role === 'owner' ? agentNameOf(ag) + ' + ' + T.owner : 'Dr. Mahmoud', [agentChips(ag, () => render()), list, h('div', { style: 'height:150px' })], composer);
   async function poll() {
     // Re-read the last few messages too, so translations that arrive later replace the original text
     const msgs = await api('/api/messages?after=' + Math.max(0, LAST_MSG - 15) + (ag ? '&agent=' + ag : ''));
