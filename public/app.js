@@ -107,7 +107,9 @@ async function render() {
   document.querySelectorAll('.modal').forEach(m => m.remove()); // a dialog left open must not cover the next page
   if (!ME) return renderLogin();
   T = ME.role === 'owner' ? I18N.ar : I18N.en; // set before building the page body, not only in shell()
+  if (ME.pending) return renderPending();
   const { page, id } = route();
+  if (ME.role === 'owner') setTimeout(devicesBanner, 0);
   try {
     if (page === 'chat') return await renderChat();
     if (page === 'items' && id) return await renderItem(Number(id));
@@ -138,8 +140,33 @@ function renderLogin() {
       h('label', { for: 'pin' }, 'الرقم السري · PIN', pin), err,
       h('button', { class: 'btn primary', onclick: async () => {
         try { await api('/api/login', { method: 'POST', body: { role, pin: pin.value } }); ME = await api('/api/me'); location.hash = ''; render(); }
-        catch { err.textContent = 'الرقم السري غير صحيح · Wrong PIN'; }
+        catch (e) {
+          err.textContent = e.status === 429 ? 'محاولات غلط كتير، جرّب بعد ' + Math.ceil((e.data.retry_after || 900) / 60) + ' دقيقة · Too many tries, wait ' + Math.ceil((e.data.retry_after || 900) / 60) + ' min'
+            : 'الرقم السري غير صحيح · Wrong PIN';
+        }
       } }, 'دخول · Log in'))));
+}
+
+// ---------- new device waiting for Dr. Mahmoud's approval ----------
+function renderPending() {
+  document.documentElement.dir = ME.role === 'owner' ? 'rtl' : 'ltr';
+  const owner = ME.role === 'owner';
+  const text = ME.rejected ? (owner ? 'الجهاز ده اترفض.' : 'This device was not approved by Dr. Mahmoud.')
+    : (owner ? 'الجهاز ده جديد. افتح البرنامج من موبايلك المعتاد ووافق عليه من «التقرير».' : 'This is a new device. Dr. Mahmoud must approve it before you can use the app. Please ask him; this page opens by itself once he approves.');
+  $app.replaceChildren(h('header', { class: 'top' }, h('h1', {}, owner ? 'مستني الموافقة' : 'Waiting for approval')),
+    h('main', {}, h('div', { class: ME.rejected ? 'alert' : 'notice' }, h('div', { style: 'font-size:40px' }, ME.rejected ? '⛔' : '⏳'), h('div', {}, text)),
+      h('button', { class: 'btn', onclick: async () => { await api('/api/logout', { method: 'POST' }).catch(() => {}); ME = null; render(); } }, owner ? 'خروج' : 'Log out')));
+  POLL = setInterval(async () => { try { const me = await api('/api/me'); if (!me.pending) { ME = me; render(); } else if (me.rejected !== ME.rejected) { ME = me; render(); } } catch { /* offline */ } }, 5000);
+}
+// Banner on every page while a new device waits for approval
+async function devicesBanner() {
+  try {
+    const list = await api('/api/devices');
+    const n = list.filter(d => d.status === 'pending').length;
+    const main = document.querySelector('main');
+    if (!n || !main || main.querySelector('.devbanner')) return;
+    main.prepend(h('a', { href: '#/report', class: 'alert devbanner', style: 'text-decoration:none;display:block' }, '📱 ' + T.devPendingBanner.replace('{n}', fmt(n))));
+  } catch { /* ignore */ }
 }
 
 // ---------- chat ----------
@@ -472,7 +499,10 @@ async function renderReport() {
     R.per_agent.length > 1 ? h('div', { class: 'card' }, h('b', {}, T.perAgent),
       h('div', { class: 'cmp' }, h('table', {}, h('thead', {}, h('tr', {}, [T.agent, T.openOrders, T.offersN, T.approvedN, T.spent, T.score].map(x => h('th', {}, x)))),
         h('tbody', {}, R.per_agent.filter(a => a.active).map(a => h('tr', {}, h('td', {}, a.name), h('td', {}, fmt(a.open)), h('td', {}, fmt(a.offers)), h('td', {}, fmt(a.approved)), h('td', {}, fmt(a.spent_rmb) + ' ¥'), h('td', {}, a.rating == null ? '—' : fmt(a.rating, 1)))))))) : null,
+    ME.pin_weak ? h('div', { class: 'alert' }, h('b', {}, '⚠️ ' + T.weakPin), h('div', {}, T.weakPinHint)) : null,
+    devicesCard(),
     agentsCard(),
+    pinCard(),
     updateCard(),
     h('div', { class: 'card' }, h('b', {}, T.settings), h('label', { for: 'r-rate' }, T.rate, rate),
       h('button', { class: 'btn primary', onclick: async () => { await api('/api/settings', { method: 'POST', body: { egp_per_rmb: rate.value } }); ME = await api('/api/me'); renderReport(); } }, T.save))
@@ -506,6 +536,40 @@ function agentsCard() {
       h('button', { class: 'btn small', onclick: async () => { try { await api('/api/agents/' + a.id, { method: 'PATCH', body: { active: !a.active } }); reload(); } catch (e) { alertBox(T.agentErr[e.message] || e.message); } } }, a.active ? T.stop : T.activate))),
     h('button', { class: 'btn primary', onclick: () => dialog(null) }, '+ ' + T.addAgent));
 }
+// Devices: approve new phones, remove old ones
+function devicesCard() {
+  const box = h('div', { class: 'card' }, h('b', {}, T.devices), h('div', { class: 'muted' }, '…'));
+  const act = async (id, action) => { try { await api('/api/devices/' + id, { method: 'POST', body: { action } }); load(); } catch (e) { alertBox(T.devErr[e.message] || e.message); } };
+  const load = async () => {
+    const list = await api('/api/devices').catch(() => []);
+    const row = (d) => h('div', { class: d.status === 'pending' ? 'notice' : '', style: 'display:flex;flex-direction:column;gap:4px;padding:8px 0;border-bottom:1px solid var(--line)' },
+      h('div', { class: 'row between' }, h('b', {}, (d.role === 'owner' ? T.owner : d.user_name) + (d.current ? ' · ' + T.thisDevice : '')), h('span', { class: 'badge', style: 'background:' + ({ pending: '#B45309', approved: '#0E7C66', rejected: '#9B2C1F' }[d.status]) }, T.devStatus[d.status])),
+      h('div', { class: 'muted', dir: 'ltr', style: 'text-align:right' }, d.name + ' · ' + (d.last_ip || d.ip)),
+      h('div', { class: 'muted' }, (d.last_seen ? T.lastSeen + ' ' + when(d.last_seen) : T.requested + ' ' + when(d.created_at))),
+      d.status === 'pending' ? h('div', { class: 'row' }, h('button', { class: 'btn primary grow', onclick: () => act(d.id, 'approve') }, T.approveDev), h('button', { class: 'btn grow', onclick: () => act(d.id, 'reject') }, T.rejectDev))
+        : d.status === 'approved' && !d.current ? h('button', { class: 'btn small', onclick: () => act(d.id, 'remove') }, T.removeDev)
+        : d.status === 'rejected' ? h('button', { class: 'btn small', onclick: () => act(d.id, 'approve') }, T.approveDev) : null);
+    box.replaceChildren(h('b', {}, T.devices), h('div', { class: 'muted' }, T.devicesHint), ...list.map(row));
+  };
+  load();
+  return box;
+}
+// Change my PIN (6 digits or more)
+function pinCard() {
+  const cur = h('input', { id: 'pc-cur', type: 'password', inputmode: 'numeric', autocomplete: 'current-password' });
+  const nw = h('input', { id: 'pc-new', type: 'password', inputmode: 'numeric', autocomplete: 'new-password' });
+  const nw2 = h('input', { id: 'pc-new2', type: 'password', inputmode: 'numeric', autocomplete: 'new-password' });
+  const msg = h('div', {});
+  return h('div', { class: 'card' }, h('b', {}, T.changePin),
+    h('label', { for: 'pc-cur' }, T.curPin, cur), h('label', { for: 'pc-new' }, T.newPin, nw), h('label', { for: 'pc-new2' }, T.newPin2, nw2), msg,
+    h('button', { class: 'btn primary', onclick: async () => {
+      msg.className = 'err';
+      if (nw.value !== nw2.value) { msg.textContent = T.pinMismatch; return; }
+      try { await api('/api/me/pin', { method: 'POST', body: { current: cur.value, pin: nw.value } }); ME = await api('/api/me'); msg.className = 'good'; msg.textContent = T.pinChanged; cur.value = nw.value = nw2.value = ''; }
+      catch (e) { msg.textContent = T.pinErr[e.message] || e.message; }
+    } }, T.save));
+}
+
 // "Update the app" button: no terminal needed after the first install
 function updateCard() {
   const box = h('div', { class: 'card' }, h('b', {}, T.updTitle), h('div', { class: 'muted' }, '…'));

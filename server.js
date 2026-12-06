@@ -22,6 +22,8 @@ const q1sql = (sql) => db.prepare(sql).get();
 db.exec(`
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, role TEXT, name TEXT, pin_hash TEXT, token TEXT, commission REAL, active INTEGER DEFAULT 1, created_at TEXT);
+CREATE TABLE IF NOT EXISTS devices(id INTEGER PRIMARY KEY, user_id INTEGER, dev_hash TEXT, name TEXT, ip TEXT, status TEXT, created_at TEXT, decided_at TEXT, last_seen TEXT, last_ip TEXT);
+CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id INTEGER, device_id INTEGER, created_at TEXT, expires_at TEXT);
 CREATE TABLE IF NOT EXISTS item_agents(item_id INTEGER, agent_id INTEGER, created_at TEXT, PRIMARY KEY(item_id, agent_id));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS suppliers(id INTEGER PRIMARY KEY, name TEXT, platform TEXT, link TEXT, contact TEXT, created_at TEXT);
@@ -49,7 +51,7 @@ if (/role TEXT UNIQUE/.test((q1sql("SELECT sql FROM sqlite_master WHERE name='us
     DROP TABLE users; ALTER TABLE users_v2 RENAME TO users; COMMIT;`);
 }
 // Columns added after the first release
-for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTEGER'], ['ledger', 'agent_id INTEGER'], ['quotes', 'agent_id INTEGER'], ['notifications', 'user_id INTEGER'], ['users', 'last_seen TEXT'], ['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT']]) {
+for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTEGER'], ['ledger', 'agent_id INTEGER'], ['quotes', 'agent_id INTEGER'], ['notifications', 'user_id INTEGER'], ['users', 'last_seen TEXT'], ['users', 'pin_weak INTEGER'], ['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT']]) {
   try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${c}`); } catch { /* already there */ }
 }
 const now = () => new Date().toISOString();
@@ -62,21 +64,46 @@ if (!getSetting('commission')) setSetting('commission', '0.05');
 if (!getSetting('egp_per_rmb')) setSetting('egp_per_rmb', '0');
 
 // ---------- auth ----------
-const hashPin = (pin) => crypto.createHash('sha256').update('cat-salt:' + pin).digest('hex');
-function ensureUser(role, name, pin) {
-  const u = q1('SELECT * FROM users WHERE role=?', role);
-  if (!u && pin) run('INSERT INTO users(role,name,pin_hash) VALUES(?,?,?)', role, name, hashPin(pin));
-  else if (u && pin && u.pin_hash !== hashPin(pin)) run('UPDATE users SET pin_hash=? WHERE role=?', hashPin(pin), role);
+// PINs are stored with scrypt and a random salt per user ("s1$salt$hash").
+// Hashes from version 1 (sha256) still work and are upgraded at the next login.
+const SCRYPT = { N: 16384, r: 8, p: 1 };
+const MIN_PIN = 6;
+const sha = (x) => crypto.createHash('sha256').update(String(x)).digest('hex');
+function hashPin(pin) {
+  const salt = crypto.randomBytes(16);
+  return `s1$${salt.toString('hex')}$${crypto.scryptSync(String(pin), salt, 32, SCRYPT).toString('hex')}`;
 }
-ensureUser('owner', process.env.OWNER_NAME || 'Dr. Mahmoud', process.env.OWNER_PIN);
-// AGENT_PIN in the settings file belongs to the first agent. It is applied when it changes,
-// so a PIN set later in the app is not overwritten on every restart.
-(function seedFirstAgent(pin) {
-  const first = q1("SELECT * FROM users WHERE role='agent' ORDER BY id LIMIT 1");
-  if (!first && pin) run("INSERT INTO users(role,name,pin_hash,active,created_at) VALUES('agent',?,?,1,?)", process.env.AGENT_NAME || 'Agent', hashPin(pin), now());
-  else if (first && pin && getSetting('agent_env_pin') !== hashPin(pin)) run('UPDATE users SET pin_hash=? WHERE id=?', hashPin(pin), first.id);
-  if (pin) setSetting('agent_env_pin', hashPin(pin));
-})(process.env.AGENT_PIN);
+function checkPin(stored, pin) {
+  if (!stored) return false;
+  pin = String(pin == null ? '' : pin);
+  if (stored.startsWith('s1$')) {
+    const [, salt, h] = stored.split('$');
+    return crypto.timingSafeEqual(crypto.scryptSync(pin, Buffer.from(salt, 'hex'), 32, SCRYPT), Buffer.from(h, 'hex'));
+  }
+  const a = Buffer.from(sha('cat-salt:' + pin)), b = Buffer.from(stored);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+const pinWeak = (pin) => (String(pin).length < MIN_PIN ? 1 : 0);
+const pinTaken = (pin, exceptId = 0) => q('SELECT id,pin_hash FROM users WHERE id!=?', exceptId).some(u => checkPin(u.pin_hash, pin));
+
+// A PIN in the settings file (/etc/china-tracker.env) is applied only when that value changes,
+// so a PIN changed later in the app is not overwritten on every restart or update.
+function applyEnvPin(userId, pin, key) {
+  if (!pin || !userId) return;
+  const marker = getSetting(key);
+  if (marker && checkPin(marker, pin)) return;
+  run('UPDATE users SET pin_hash=?, pin_weak=? WHERE id=?', hashPin(pin), pinWeak(pin), userId);
+  setSetting(key, hashPin(pin));
+}
+(function seedUsers() {
+  const oPin = process.env.OWNER_PIN, aPin = process.env.AGENT_PIN;
+  let owner = q1("SELECT id FROM users WHERE role='owner' ORDER BY id LIMIT 1");
+  if (!owner && oPin) { run("INSERT INTO users(role,name,pin_hash,pin_weak,active,created_at) VALUES('owner',?,?,?,1,?)", process.env.OWNER_NAME || 'Dr. Mahmoud', hashPin(oPin), pinWeak(oPin), now()); setSetting('owner_env_pin', hashPin(oPin)); }
+  else if (owner) applyEnvPin(owner.id, oPin, 'owner_env_pin');
+  const first = q1("SELECT id FROM users WHERE role='agent' ORDER BY id LIMIT 1");
+  if (!first && aPin) { run("INSERT INTO users(role,name,pin_hash,pin_weak,active,created_at) VALUES('agent',?,?,?,1,?)", process.env.AGENT_NAME || 'Agent', hashPin(aPin), pinWeak(aPin), now()); setSetting('agent_env_pin', hashPin(aPin)); }
+  else if (first) applyEnvPin(first.id, aPin, 'agent_env_pin');
+})();
 const OWNER_ID = () => (q1("SELECT id FROM users WHERE role='owner' ORDER BY id LIMIT 1") || {}).id;
 const agentList = () => q("SELECT id,name,commission,active,last_seen FROM users WHERE role='agent' ORDER BY id");
 const activeAgents = () => agentList().filter(a => a.active);
@@ -96,16 +123,106 @@ if (!getSetting('multi_agent_migrated')) {
     setSetting('multi_agent_migrated', now());
   }
 }
-ensureUser('agent', process.env.AGENT_NAME || 'Agent', process.env.AGENT_PIN);
 
-function userFrom(req) {
-  const m = /(?:^|;\s*)tok=([a-f0-9]+)/.exec(req.headers.cookie || '');
-  const tok = m ? m[1] : (req.headers['x-token'] || '');
-  const u = tok ? q1('SELECT id,role,name,last_seen FROM users WHERE token=? AND active=1', tok) : null;
+// ---------- sessions and approved devices ----------
+// Each browser gets a device id (cookie "dev"). A login from a new device stays "pending" until
+// Dr. Mahmoud approves it in the app, so a shared PIN alone is not enough to get in.
+const SESSION_DAYS = 180;
+function cookies(req) {
+  const o = {};
+  for (const part of String(req.headers.cookie || '').split(';')) { const i = part.indexOf('='); if (i > 0) o[part.slice(0, i).trim()] = part.slice(i + 1).trim(); }
+  return o;
+}
+const isHttps = (req) => String(req.headers['x-forwarded-proto'] || '') === 'https';
+function setCookie(req, res, name, val, maxAge) {
+  res.cookies = [...(res.cookies || []), `${name}=${val}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${isHttps(req) ? '; Secure' : ''}`];
+}
+// Caddy (on this server) adds the visitor's address as the last X-Forwarded-For entry
+function clientIp(req) {
+  const ra = String(req.socket.remoteAddress || '');
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',').map(x => x.trim()).filter(Boolean);
+  return ((/^(::ffff:)?127\.|^::1$/.test(ra) && xff.length) ? xff[xff.length - 1] : ra).replace(/^::ffff:/, '');
+}
+function deviceName(ua) {
+  ua = String(ua || '');
+  const model = (/Android [\d.]+; (?:[a-z]{2}-[a-z]{2}; )?([^;)]+)/i.exec(ua) || [])[1];
+  const os = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android' + (model && model !== 'K' ? ' ' + model.trim() : '') : /Windows/.test(ua) ? 'Windows' : /Mac OS X/.test(ua) ? 'Mac' : /Linux/.test(ua) ? 'Linux' : 'Unknown';
+  const br = /MicroMessenger/.test(ua) ? 'WeChat' : /SamsungBrowser/.test(ua) ? 'Samsung Internet' : /Edg\//.test(ua) ? 'Edge' : /OPR\//.test(ua) ? 'Opera' : /Firefox\//.test(ua) ? 'Firefox' : /CriOS|Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Browser';
+  return (br + ' · ' + os).slice(0, 80);
+}
+const token = () => crypto.randomBytes(32).toString('hex');
+function newSession(req, res, userId, deviceId) {
+  const t = token();
+  run('INSERT INTO sessions(token_hash,user_id,device_id,created_at,expires_at) VALUES(?,?,?,?,?)', sha(t), userId, deviceId, now(), new Date(Date.now() + SESSION_DAYS * 86400000).toISOString());
+  setCookie(req, res, 'tok', t, SESSION_DAYS * 86400);
+}
+function deviceFor(req, res, user) {
+  let dev = cookies(req).dev;
+  if (!/^[a-f0-9]{64}$/.test(dev || '')) { dev = token(); setCookie(req, res, 'dev', dev, 2 * 365 * 86400); }
+  const d = q1('SELECT * FROM devices WHERE user_id=? AND dev_hash=?', user.id, sha(dev));
+  if (d) return d;
+  // Dr. Mahmoud's first device is approved automatically (nobody else could approve it)
+  const auto = user.role === 'owner' && !q1("SELECT 1 FROM devices WHERE user_id=? AND status='approved'", user.id);
+  const info = run('INSERT INTO devices(user_id,dev_hash,name,ip,status,created_at,last_ip) VALUES(?,?,?,?,?,?,?)', user.id, sha(dev), deviceName(req.headers['user-agent']), clientIp(req), auto ? 'approved' : 'pending', now(), clientIp(req));
+  return q1('SELECT * FROM devices WHERE id=?', Number(info.lastInsertRowid));
+}
+function userFrom(req, res) {
+  const tok = cookies(req).tok;
+  if (!/^[a-f0-9]{48,64}$/.test(tok || '')) return null;
+  let s = q1('SELECT s.*, d.status FROM sessions s LEFT JOIN devices d ON d.id=s.device_id WHERE s.token_hash=?', sha(tok));
+  if (!s) {
+    // A login from before this update (token kept in users.token): keep that phone logged in as an approved device
+    const legacy = q1('SELECT * FROM users WHERE token=? AND active=1', tok);
+    if (!legacy || !res) return null;
+    const dev = token();
+    const di = run("INSERT INTO devices(user_id,dev_hash,name,ip,status,created_at,decided_at,last_ip) VALUES(?,?,?,?,'approved',?,?,?)", legacy.id, sha(dev), deviceName(req.headers['user-agent']), clientIp(req), now(), now(), clientIp(req));
+    run('INSERT INTO sessions(token_hash,user_id,device_id,created_at,expires_at) VALUES(?,?,?,?,?)', sha(tok), legacy.id, Number(di.lastInsertRowid), now(), new Date(Date.now() + SESSION_DAYS * 86400000).toISOString());
+    run('UPDATE users SET token=NULL WHERE id=?', legacy.id);
+    setCookie(req, res, 'dev', dev, 2 * 365 * 86400);
+    setCookie(req, res, 'tok', tok, SESSION_DAYS * 86400);
+    s = q1('SELECT s.*, d.status FROM sessions s LEFT JOIN devices d ON d.id=s.device_id WHERE s.token_hash=?', sha(tok));
+  }
+  if (!s || s.expires_at < now() || !s.status) { if (s) run('DELETE FROM sessions WHERE token_hash=?', s.token_hash); return null; }
+  const u = q1('SELECT id,role,name,last_seen,pin_weak FROM users WHERE id=? AND active=1', s.user_id);
+  if (!u) return null;
+  u.pending = s.status !== 'approved';
+  u.rejected = s.status === 'rejected';
+  u.device_id = s.device_id;
+  u.session = s.token_hash;
   // Presence: remember when each person last used the app (written at most every 20 seconds)
-  if (u && (!u.last_seen || Date.now() - Date.parse(u.last_seen) > 20000)) run('UPDATE users SET last_seen=? WHERE id=?', now(), u.id);
-  if (u) delete u.last_seen;
+  if (!u.pending && (!u.last_seen || Date.now() - Date.parse(u.last_seen) > 20000)) {
+    run('UPDATE users SET last_seen=? WHERE id=?', now(), u.id);
+    run('UPDATE devices SET last_seen=?, last_ip=? WHERE id=?', now(), clientIp(req), s.device_id);
+  }
+  delete u.last_seen;
   return u;
+}
+// Version 1 could leave two agents with the same PIN (old sha256 hashes are equal); warn Dr. Mahmoud once
+(function warnDuplicatePins() {
+  const legacy = q("SELECT id,name,pin_hash FROM users WHERE role='agent' AND pin_hash NOT LIKE 's1$%'");
+  const dup = legacy.filter(a => legacy.some(b => b.id !== a.id && b.pin_hash === a.pin_hash));
+  if (dup.length && !getSetting('dup_pin_warned')) {
+    setSetting('dup_pin_warned', now());
+    setTimeout(() => notifyOwner('⚠️ الوكلاء دول ليهم نفس الرقم السري: ' + dup.map(a => a.name).join('، ') + '. غيّر رقم كل واحد من «التقرير» ثم «الوكلاء».'), 0);
+  }
+})();
+const endSessions = (userId, exceptHash = '') => run('DELETE FROM sessions WHERE user_id=? AND token_hash!=?', userId, exceptHash);
+
+// ---------- login lockout ----------
+// 5 wrong PINs from one address, or 20 for one role from anywhere, within 15 minutes lock login for 15 minutes.
+const FAILS = new Map();
+const WINDOW = 15 * 60 * 1000;
+function recent(key) { const t = Date.now(); const a = (FAILS.get(key) || []).filter(x => t - x < WINDOW); FAILS.set(key, a); return a; }
+function lockedFor(ip, role) {
+  const a = recent('ip:' + ip), b = recent('role:' + role);
+  if (a.length >= 5) return Math.ceil((a[0] + WINDOW - Date.now()) / 1000);
+  if (b.length >= 20) return Math.ceil((b[0] + WINDOW - Date.now()) / 1000);
+  return 0;
+}
+function recordFail(ip, role) {
+  recent('ip:' + ip).push(Date.now()); recent('role:' + role).push(Date.now());
+  const n = recent('ip:' + ip).length, r = recent('role:' + role).length;
+  if (n === 5 || r === 20) notifyOwner(`🔒 محاولات دخول غلط كتير (${role === 'owner' ? 'حسابك' : 'حساب وكيل'}) من ${ip}. الدخول اتقفل ١٥ دقيقة.`);
 }
 
 // ---------- workflow ----------
@@ -347,7 +464,8 @@ async function updateInfo() {
 // ---------- http helpers ----------
 function send(res, code, obj, headers = {}) {
   const body = JSON.stringify(obj);
-  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', ...headers });
+  if (res.cookies) headers['set-cookie'] = [...res.cookies, ...(headers['set-cookie'] ? [].concat(headers['set-cookie']) : [])];
+  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers });
   res.end(body);
 }
 function readBody(req, limit = 1024 * 1024) {
@@ -358,7 +476,25 @@ function readBody(req, limit = 1024 * 1024) {
     req.on('error', reject);
   });
 }
-async function json(req) { const b = await readBody(req); return b.length ? JSON.parse(b.toString('utf8')) : {}; }
+async function json(req) {
+  const b = await readBody(req);
+  try { const v = b.length ? JSON.parse(b.toString('utf8')) : {}; return v && typeof v === 'object' ? v : {}; } catch { throw Object.assign(new Error('bad json'), { code: 400 }); }
+}
+// Check the first bytes so a file cannot pretend to be an image
+function fileLooksLike(ext, b) {
+  if (b.length < 12) return false;
+  const at = (i, str) => b.subarray(i, i + str.length).toString('latin1') === str;
+  switch (ext) {
+    case '.jpg': return b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF;
+    case '.png': return b[0] === 0x89 && at(1, 'PNG');
+    case '.gif': return at(0, 'GIF8');
+    case '.webp': return at(0, 'RIFF') && at(8, 'WEBP');
+    case '.pdf': return at(0, '%PDF-');
+    case '.heic': case '.mp4': return at(4, 'ftyp');
+    case '.mov': return ['ftyp', 'moov', 'mdat', 'wide', 'free', 'skip', 'pnot'].some(x => at(4, x));
+    default: return false;
+  }
+}
 const EXT = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif', 'image/heic': '.heic', 'video/mp4': '.mp4', 'video/quicktime': '.mov', 'application/pdf': '.pdf' };
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.heic': 'image/heic', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.pdf': 'application/pdf' };
 
@@ -379,29 +515,78 @@ async function api(req, res, url, user) {
   let r;
 
   if (p === '/api/login' && m === 'POST') {
-    const { role, pin } = await json(req);
+    const b = await json(req);
+    const r0 = b.role === 'owner' ? 'owner' : 'agent', pin = String(b.pin || '');
+    const ip = clientIp(req);
+    const wait = lockedFor(ip, r0);
+    if (wait) return send(res, 429, { error: 'locked', retry_after: wait });
     // Several agents: the PIN tells which one is logging in
-    const u = q1('SELECT * FROM users WHERE role=? AND active=1 AND pin_hash=? ORDER BY id LIMIT 1', role, hashPin(String(pin || '')));
-    if (!u) return send(res, 401, { error: 'bad_pin' });
-    const tok = crypto.randomBytes(24).toString('hex');
-    run('UPDATE users SET token=? WHERE id=?', tok, u.id);
-    return send(res, 200, { role: u.role, name: u.name }, { 'set-cookie': `tok=${tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000` });
+    const u = /^\d{4,12}$/.test(pin) ? q('SELECT * FROM users WHERE role=? AND active=1 ORDER BY id', r0).find(x => checkPin(x.pin_hash, pin)) : null;
+    if (!u) { recordFail(ip, r0); return send(res, 401, { error: 'bad_pin' }); }
+    FAILS.delete('ip:' + ip);
+    if (!u.pin_hash.startsWith('s1$') || u.pin_weak == null) run('UPDATE users SET pin_hash=?, pin_weak=? WHERE id=?', hashPin(pin), pinWeak(pin), u.id);
+    let d = deviceFor(req, res, u);
+    if (d.status === 'rejected' || d.status === 'removed') { run("UPDATE devices SET status='pending', decided_at=NULL, last_ip=? WHERE id=?", ip, d.id); d = { ...d, status: 'pending' }; }
+    if (d.status === 'pending') notifyOwner(`📱 جهاز جديد بيطلب يدخل: ${u.role === 'owner' ? 'حسابك' : u.name} · ${d.name} · ${ip}. وافق أو ارفض من «التقرير».`);
+    newSession(req, res, u.id, d.id);
+    return send(res, 200, { role: u.role, name: u.name, pending: d.status !== 'approved' });
   }
   if (!user) return send(res, 401, { error: 'login' });
   const role = user.role;
+  if (p === '/api/logout' && m === 'POST') { run('DELETE FROM sessions WHERE token_hash=?', user.session); return send(res, 200, {}, { 'set-cookie': 'tok=; Path=/; Max-Age=0' }); }
+  // A device waiting for approval can only ask whether it has been approved
+  if (user.pending) {
+    if (p === '/api/me') return send(res, 200, { role, name: user.name, pending: true, rejected: user.rejected });
+    return send(res, 403, { error: 'pending_approval' });
+  }
+  const pubUser = { id: user.id, role, name: user.name, pin_weak: !!user.pin_weak };
 
-  if (p === '/api/me') return send(res, 200, { ...user, ai: ai.enabled, commission: role === 'agent' ? commissionFor(user.id) : undefined,
+  if (p === '/api/me') return send(res, 200, { ...pubUser, ai: ai.enabled,
+    pending_devices: role === 'owner' ? q1("SELECT COUNT(*) n FROM devices WHERE status='pending'").n : undefined, commission: role === 'agent' ? commissionFor(user.id) : undefined,
     agents: role === 'owner' ? agentList().map(a => ({ ...a, commission: commissionFor(a.id) })) : undefined,
     settings: { commission: defaultCommission(), egp_per_rmb: Number(getSetting('egp_per_rmb')) } });
+
+  // ---- change my own PIN ----
+  if (p === '/api/me/pin' && m === 'POST') {
+    const b = await json(req);
+    const ip = clientIp(req);
+    if (lockedFor(ip, role)) return send(res, 429, { error: 'locked' });
+    const me = q1('SELECT * FROM users WHERE id=?', user.id);
+    if (!checkPin(me.pin_hash, b.current)) { recordFail(ip, role); return send(res, 403, { error: 'bad_pin' }); }
+    const pin = String(b.pin || '').trim();
+    if (!new RegExp(`^\\d{${MIN_PIN},12}$`).test(pin)) return send(res, 400, { error: 'pin_short' });
+    if (pinTaken(pin, user.id)) return send(res, 409, { error: 'pin_taken' });
+    run('UPDATE users SET pin_hash=?, pin_weak=0 WHERE id=?', hashPin(pin), user.id);
+    endSessions(user.id, user.session); // other phones must log in again
+    return send(res, 200, { ok: true });
+  }
+
+  // ---- devices (owner approves new ones and can remove any) ----
+  if (p === '/api/devices' && m === 'GET' && role === 'owner') {
+    return send(res, 200, q("SELECT d.id,d.user_id,d.name,d.ip,d.last_ip,d.status,d.created_at,d.decided_at,d.last_seen,u.name user_name,u.role FROM devices d JOIN users u ON u.id=d.user_id WHERE d.status!='removed' ORDER BY CASE d.status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, COALESCE(d.last_seen,d.created_at) DESC LIMIT 100")
+      .map(d => ({ ...d, current: d.id === user.device_id })));
+  }
+  if ((r = /^\/api\/devices\/(\d+)$/.exec(p)) && m === 'POST' && role === 'owner') {
+    const d = q1('SELECT * FROM devices WHERE id=?', Number(r[1]));
+    if (!d) return send(res, 404, { error: 'not_found' });
+    const { action } = await json(req);
+    if (action === 'approve') run("UPDATE devices SET status='approved', decided_at=? WHERE id=?", now(), d.id);
+    else if (action === 'reject' || action === 'remove') {
+      if (d.id === user.device_id) return send(res, 409, { error: 'current_device' });
+      run('UPDATE devices SET status=?, decided_at=? WHERE id=?', action === 'reject' ? 'rejected' : 'removed', now(), d.id);
+      run('DELETE FROM sessions WHERE device_id=?', d.id);
+    } else return send(res, 400, { error: 'bad_action' });
+    return send(res, 200, { ok: true });
+  }
 
   // ---- agents (owner manages them) ----
   if (p === '/api/agents' && m === 'POST' && role === 'owner') {
     const b = await json(req);
     const pin = String(b.pin || '').trim(), name = String(b.name || '').trim().slice(0, 60);
-    if (!name || !/^\d{4,10}$/.test(pin)) return send(res, 400, { error: 'name_pin' });
-    if (q1('SELECT 1 FROM users WHERE pin_hash=?', hashPin(pin))) return send(res, 409, { error: 'pin_taken' });
+    if (!name || !new RegExp(`^\\d{${MIN_PIN},12}$`).test(pin)) return send(res, 400, { error: 'name_pin' });
+    if (pinTaken(pin)) return send(res, 409, { error: 'pin_taken' });
     const c = num(b.commission_pct);
-    run("INSERT INTO users(role,name,pin_hash,commission,active,created_at) VALUES('agent',?,?,?,1,?)", name, hashPin(pin), c == null ? null : c / 100, now());
+    run("INSERT INTO users(role,name,pin_hash,pin_weak,commission,active,created_at) VALUES('agent',?,?,0,?,1,?)", name, hashPin(pin), c == null ? null : c / 100, now());
     return send(res, 200, { agents: agentList().map(a => ({ ...a, commission: commissionFor(a.id) })) });
   }
   if ((r = /^\/api\/agents\/(\d+)$/.exec(p)) && m === 'PATCH' && role === 'owner') {
@@ -412,13 +597,15 @@ async function api(req, res, url, user) {
     if (b.commission_pct != null && b.commission_pct !== '') run('UPDATE users SET commission=? WHERE id=?', Number(b.commission_pct) / 100, a.id);
     if (b.pin) {
       const pin = String(b.pin).trim();
-      if (!/^\d{4,10}$/.test(pin)) return send(res, 400, { error: 'name_pin' });
-      if (q1('SELECT 1 FROM users WHERE pin_hash=? AND id!=?', hashPin(pin), a.id)) return send(res, 409, { error: 'pin_taken' });
-      run('UPDATE users SET pin_hash=?, token=NULL WHERE id=?', hashPin(pin), a.id);
+      if (!new RegExp(`^\\d{${MIN_PIN},12}$`).test(pin)) return send(res, 400, { error: 'name_pin' });
+      if (pinTaken(pin, a.id)) return send(res, 409, { error: 'pin_taken' });
+      run('UPDATE users SET pin_hash=?, pin_weak=0 WHERE id=?', hashPin(pin), a.id);
+      endSessions(a.id);
     }
     if (b.active != null) {
       if (!b.active && activeAgents().length <= 1 && a.active) return send(res, 409, { error: 'last_agent' });
-      run('UPDATE users SET active=?, token=CASE WHEN ?=0 THEN NULL ELSE token END WHERE id=?', b.active ? 1 : 0, b.active ? 1 : 0, a.id);
+      run('UPDATE users SET active=? WHERE id=?', b.active ? 1 : 0, a.id);
+      if (!b.active) endSessions(a.id);
     }
     return send(res, 200, { agents: agentList().map(x => ({ ...x, commission: commissionFor(x.id) })) });
   }
@@ -427,16 +614,16 @@ async function api(req, res, url, user) {
     const rows = role === 'owner' ? agentList().map(a => ({ id: a.id, last_seen: a.last_seen })) : q("SELECT id,last_seen FROM users WHERE role='owner'");
     return send(res, 200, { now: now(), people: rows });
   }
-  if (p === '/api/logout' && m === 'POST') { run('UPDATE users SET token=NULL WHERE id=?', user.id); return send(res, 200, {}, { 'set-cookie': 'tok=; Path=/; Max-Age=0' }); }
 
   if (p === '/api/upload' && m === 'POST') {
     const type = (req.headers['content-type'] || '').split(';')[0].trim();
     const ext = EXT[type];
     if (!ext) return send(res, 415, { error: 'unsupported_type' });
     const buf = await readBody(req, MAX_UPLOAD);
+    if (!fileLooksLike(ext, buf)) return send(res, 415, { error: 'unsupported_type' });
     const day = now().slice(0, 10);
     fs.mkdirSync(path.join(UPLOAD_DIR, day), { recursive: true });
-    const name = `${day}/${Date.now()}-${role}-${crypto.randomBytes(4).toString('hex')}${ext}`;
+    const name = `${day}/${crypto.randomBytes(16).toString('hex')}${ext}`; // unguessable file names
     fs.writeFileSync(path.join(UPLOAD_DIR, name), buf);
     return send(res, 200, { file: name });
   }
@@ -701,26 +888,50 @@ async function api(req, res, url, user) {
   return send(res, 404, { error: 'no_route' });
 }
 
+// A path inside base, or null if it tries to leave it
+function inside(base, rel) {
+  const f = path.resolve(base, '.' + path.sep + rel);
+  return f.startsWith(path.resolve(base) + path.sep) ? f : null;
+}
+const CSP = "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
+
 const server = http.createServer(async (req, res) => {
   try {
+    // Security headers on every answer
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=(), payment=()');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    res.setHeader('Content-Security-Policy', CSP);
+    if (isHttps(req)) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
     const url = new URL(req.url, 'http://x');
-    if (url.pathname.startsWith('/api/')) return await api(req, res, url, userFrom(req));
-    if (url.pathname.startsWith('/files/')) {
-      if (!userFrom(req)) { res.writeHead(401); return res.end(); }
-      const rel = path.normalize(decodeURIComponent(url.pathname.slice(7)));
-      if (rel.startsWith('..') || path.isAbsolute(rel)) { res.writeHead(400); return res.end(); }
-      return serveFile(res, path.join(UPLOAD_DIR, rel), 'private, max-age=31536000, immutable');
+    if (url.pathname.startsWith('/api/')) {
+      // Changes must come from this site's own pages (blocks cross-site form tricks)
+      if (req.method !== 'GET' && req.headers.origin) {
+        let host = ''; try { host = new URL(req.headers.origin).host; } catch { /* bad origin */ }
+        if (host !== req.headers.host) return send(res, 403, { error: 'bad_origin' });
+      }
+      return await api(req, res, url, userFrom(req, res));
     }
-    let rel = path.normalize(decodeURIComponent(url.pathname)).replace(/^[/\\]+/, '');
-    if (!rel || rel.startsWith('..')) rel = 'index.html';
-    const file = path.join(PUBLIC_DIR, rel);
-    if (!fs.existsSync(file)) return serveFile(res, path.join(PUBLIC_DIR, 'index.html'));
+    if (url.pathname.startsWith('/files/')) {
+      const u = userFrom(req, res);
+      if (!u || u.pending) { res.writeHead(401); return res.end(); }
+      const file = inside(UPLOAD_DIR, decodeURIComponent(url.pathname.slice(7)));
+      if (!file) { res.writeHead(400); return res.end(); }
+      if (!/\.pdf$/i.test(file)) res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox");
+      return serveFile(res, file, 'private, max-age=31536000, immutable');
+    }
+    const rel = decodeURIComponent(url.pathname).replace(/^[/\\]+/, '') || 'index.html';
+    const file = inside(PUBLIC_DIR, rel);
+    if (!file || !fs.existsSync(file)) return serveFile(res, path.join(PUBLIC_DIR, 'index.html'));
     return serveFile(res, file);
   } catch (e) {
-    console.error(e);
-    send(res, e.code === 413 ? 413 : 500, { error: e.code === 413 ? 'too_large' : 'server_error' });
+    if (e.code !== 400 && e.code !== 413) console.error(e);
+    if (!res.headersSent) send(res, e.code === 413 ? 413 : e.code === 400 ? 400 : 500, { error: e.code === 413 ? 'too_large' : e.code === 400 ? 'bad_request' : 'server_error' });
   }
 });
 
-if (require.main === module) server.listen(PORT, () => console.log(`App on http://localhost:${PORT}`));
+// Only reachable through Caddy (HTTPS) on the same server, never directly from the internet
+if (require.main === module) server.listen(PORT, process.env.HOST || '127.0.0.1', () => console.log(`App on http://localhost:${PORT}`));
 module.exports = { server, runReminders, db };

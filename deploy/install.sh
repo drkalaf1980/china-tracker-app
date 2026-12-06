@@ -70,6 +70,7 @@ if [ -f "$SRC_DIR/VERSION" ]; then cp "$SRC_DIR/VERSION" "$APP_DIR/VERSION"; els
 echo "$DOMAIN" > /etc/china-tracker.domain
 (cd "$APP_DIR" && npm ci --omit=dev --no-audit --no-fund)
 chown -R tracker:tracker "$DATA_DIR"
+chmod 750 "$DATA_DIR"
 
 ENV_FILE=/etc/china-tracker.env
 if [ ! -f "$ENV_FILE" ]; then
@@ -101,6 +102,18 @@ WorkingDirectory=$APP_DIR
 ExecStart=$NODE_BIN --no-warnings $APP_DIR/server.js
 User=tracker
 Restart=always
+# Sandbox: the app can only write its own data folder
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=$DATA_DIR
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target
@@ -205,10 +218,36 @@ EOF
 systemctl daemon-reload
 systemctl enable --now china-tracker-update.path
 
+echo "==> Server protection (fail2ban for SSH, automatic security updates)"
+if [ "$PM" = apt-get ]; then
+  $APT install -y fail2ban unattended-upgrades >/dev/null 2>&1 || echo "!! could not install fail2ban/unattended-upgrades"
+  printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' > /etc/apt/apt.conf.d/20auto-upgrades
+else
+  $PM install -y epel-release >/dev/null 2>&1 || true
+  $PM install -y fail2ban dnf-automatic >/dev/null 2>&1 || echo "!! could not install fail2ban"
+  systemctl enable --now dnf-automatic-install.timer >/dev/null 2>&1 || true
+fi
+if [ -d /etc/fail2ban ]; then
+  mkdir -p /etc/fail2ban/jail.d
+  # Ban an address for 1 hour after 5 failed SSH logins in 10 minutes.
+  # Private/Tencent internal ranges are never banned (the cloud web terminal connects from them).
+  cat > /etc/fail2ban/jail.d/china-tracker.local <<EOF
+[DEFAULT]
+ignoreip = 127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16
+[sshd]
+enabled = true
+maxretry = 5
+findtime = 10m
+bantime = 1h
+EOF
+  systemctl enable fail2ban >/dev/null 2>&1 || true
+  systemctl restart fail2ban || echo "!! fail2ban did not start"
+fi
+
 echo "==> Daily backup of the data folder (kept 14 days)"
 cat > /usr/local/bin/china-tracker-backup <<EOF
 #!/bin/sh
-mkdir -p /var/backups/china-tracker
+mkdir -p /var/backups/china-tracker && chmod 700 /var/backups/china-tracker
 tar -czf /var/backups/china-tracker/data-\$(date +%F).tgz -C $DATA_DIR .
 find /var/backups/china-tracker -name 'data-*.tgz' -mtime +14 -delete
 EOF
