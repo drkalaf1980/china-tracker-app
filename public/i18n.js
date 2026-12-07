@@ -4,7 +4,7 @@ window.I18N = {
     dir: 'rtl', appName: 'متابعة الشراء من الصين',
     login: 'دخول', who: 'من أنت؟', owner: 'د. محمود', agent: 'الوكيل', pin: 'الرقم السري', badPin: 'الرقم السري غير صحيح',
     tabs: { chat: 'المحادثة', items: 'المنتجات', suppliers: 'الموردين', ledger: 'الحسابات', report: 'التقرير', tasks: 'المهام' },
-    send: 'إرسال', typeMsg: 'اكتب رسالة…', typeMsgAi: 'اكتب رسالة… أو اسأل: @مساعد إيه اللي لسه ما اتشراش؟', aiTitle: 'مراجعة المساعد الذكي', aiProof: 'مراجعة الإثبات', aiQc: 'فحص الجودة', photo: 'صورة', newItem: 'منتج جديد', newItemTitle: 'طلب منتج جديد',
+    send: 'إرسال', typeMsg: 'اكتب رسالة…', typeMsgAi: 'اكتب رسالة… أو اسأل: @مساعد إيه اللي لسه ما اتشراش؟', aiTitle: 'مراجعة المساعد الذكي', aiProof: 'مراجعة الإثبات', aiQc: 'فحص الجودة', photo: 'صورة', uploading: 'بيرفع', upFail: 'فيه {n} ملف ما اترفعش. جرّب تاني.', newItem: 'منتج جديد', newItemTitle: 'طلب منتج جديد',
     title: 'اسم المنتج', qty: 'الكمية', link: 'لينك (اختياري)', create: 'إنشاء وإرسال للوكيل', cancel: 'إلغاء',
     all: 'الكل', back: 'رجوع', open: 'فتح', save: 'حفظ', logout: 'خروج',
     status: { requested: 'لم يُشترَ', bought: 'اشتُري', domestic: 'شحن محلي', warehouse: 'في المخزن', photos: 'الصور وصلت', qc_ok: 'الجودة سليمة', shipped: 'شُحن دولياً', arrived: 'وصل لك', rated: 'تم التقييم' },
@@ -38,7 +38,7 @@ window.I18N = {
     dir: 'ltr', appName: 'China Purchase Tracker',
     login: 'Log in', who: 'Who are you?', owner: 'Dr. Mahmoud', agent: 'Agent', pin: 'PIN', badPin: 'Wrong PIN',
     tabs: { chat: 'Chat', items: 'Items', suppliers: 'Suppliers', ledger: 'Account', report: 'Report', tasks: 'Tasks' },
-    send: 'Send', typeMsg: 'Type a message…', typeMsgAi: 'Type a message… or ask @ai', aiTitle: 'Assistant checks', aiProof: 'Proof check', aiQc: 'Quality check', photo: 'Photo', newItem: 'New item', newItemTitle: 'New item request',
+    send: 'Send', typeMsg: 'Type a message…', typeMsgAi: 'Type a message… or ask @ai', aiTitle: 'Assistant checks', aiProof: 'Proof check', aiQc: 'Quality check', photo: 'Photo', uploading: 'Uploading', upFail: '{n} file(s) failed to upload. Please try again.', newItem: 'New item', newItemTitle: 'New item request',
     title: 'Product name', qty: 'Quantity', link: 'Link (optional)', create: 'Create', cancel: 'Cancel',
     all: 'All', back: 'Back', open: 'Open', save: 'Save', logout: 'Log out',
     status: { requested: 'Not bought', bought: 'Bought', domestic: 'Domestic shipping', warehouse: 'At warehouse', photos: 'Photos sent', qc_ok: 'QC passed', shipped: 'Shipped', arrived: 'Arrived', rated: 'Rated' },
@@ -61,3 +61,37 @@ window.I18N = {
     quoteStatus: { offered: 'Waiting for approval', approved: 'APPROVED: buy this', rejected: 'Rejected', not_chosen: 'Not chosen' },
   }
 };
+// Simplified Chinese for the agents. Anything not listed here falls back to English.
+(function () {
+  const zh = {
+    dir: 'ltr', appName: '中国采购跟踪',
+    login: '登录', who: '你是谁？', owner: 'Mahmoud 医生', agent: '代理', pin: '密码', badPin: '密码错误',
+    tabs: { chat: '聊天', items: '商品', suppliers: '供应商', ledger: '账户', report: '报告', tasks: '任务' },
+    send: '发送', typeMsg: '输入消息…', typeMsgAi: '输入消息… 或问 @ai', aiTitle: '助手检查', aiProof: '凭证检查', aiQc: '质检', photo: '照片', uploading: '正在上传', upFail: '有 {n} 个文件上传失败，请重试。', newItem: '新商品', newItemTitle: '新商品需求',
+    title: '商品名称', qty: '数量', link: '链接（可选）', create: '创建', cancel: '取消',
+    all: '全部', back: '返回', open: '打开', save: '保存', logout: '退出',
+    status: { requested: '未购买', bought: '已购买', domestic: '国内运输中', warehouse: '已到仓库', photos: '已发照片', qc_ok: '质检通过', shipped: '已发国际', arrived: '已到达', rated: '已评价' },
+    next: { bought: '标记为已购买', domestic: '已发往仓库', warehouse: '仓库已收货', photos: '照片已上传', qc_ok: '质检通过', shipped: '已国际发货', arrived: '已到达', rated: '保存评价' },
+    need: { quote: '规格和报价', approved_quote: 'Mahmoud 医生批准报价', supplier: '供应商信息', store_link: '供应商店铺链接', payment: '订单页面或付款凭证', supplier_card: '供应商店铺页/名片（直接转账）', price: '单价', tracking_no: '国内快递单号', warehouse_photo: '仓库照片', qc_media: '各个角度的照片/视频', rating: '评价' },
+    proofType: { store_link: '店铺链接', payment: '付款凭证', supplier_card: '供应商名片', warehouse_photo: '仓库照片', qc_media: '质检照片/视频', chat_screenshot: '与供应商聊天截图', tracking: '物流' },
+    missingTitle: '请上传', proofs: '凭证', steps: '进度', cost: '费用', supplier: '供应商',
+    goods: '货款', domestic: '国内运费', commission: '佣金', totalRmb: '合计（人民币）', intl: '国际运费（埃镑）', customs: '关税（埃镑）', totalEgp: '合计（埃镑）', unitEgp: '单件成本', sell: '售价（埃镑）', margin: '利润', rate: '埃镑/人民币',
+    rating: '评价', good: '好', ok: '一般', bad: '差', note: '备注',
+    sent: '已收到', spent: '已花费', balance: '余额', unproven: '没有凭证的采购', addTransfer: '添加转账', amount: '金额（人民币）',
+    orders: '订单', score: '评分', warn: '注意：质量或可靠性差', avgDays: '国内运输平均天数',
+    week: '本周', newItems: '新商品', toWarehouse: '在仓库', weekSpent: '花费', attention: '需要处理', consolidate: '合并发货', consolidateText: '已就绪：{ready}。在路上：{soon}。',
+    notifications: '通知', runReminders: '立即发送提醒', empty: '暂无内容', settings: '设置',
+    paymentMethod: '付款方式', pm: { platform: '通过平台（1688/淘宝）', alipay_direct: '支付宝直接转账', wechat_pay: '微信直接转账', bank_direct: '银行直接转账' },
+    supName: '店铺名称', platform: '平台', contact: '联系方式', upload: '上传', addLink: '添加链接', courier: '快递公司', trackingNo: '快递单号', unitPrice: '单价（人民币）', domShip: '国内运费（人民币）',
+    quotes: '规格和报价', specRequest: 'Mahmoud 医生需要', askQuote: '索取规格和报价', askAgain: '再次索取', quoteRequested: '已索取', noOffers: '还没有报价。请点“添加报价”。', offer: '报价', price1: '单价', totalFor: '数量合计', moq: '起订量', leadDays: '交期（天）', approve: '批准', reject: '拒绝', rejectWhy: '原因（可选）', addOffer: '添加报价', attachment: '附件', specs: '规格', specsHint: '型号、功率、电压、尺寸、材质、保修、证书（CE/FDA）、配件…', photoOrPdf: '照片或产品目录（PDF）', specsPriceRequired: '请填写规格和价格', sendOffer: '发送报价',
+    onlineNow: '在线', lastSeen: '最后在线', minutes: '分钟前', hours: '小时前', days: '天前', neverSeen: '还没上线',
+    compare: '对比', totalWithCom: '含佣金', daysShort: '天', sendTo: '发送给', sentTo: '已发送给',
+    hintApproved: '报价已批准：请购买', hintWaitingAgent: '个报价等待 Mahmoud 医生批准', hintAddOffer: '请添加你的报价（规格和价格）',
+    quoteStatus: { offered: '等待批准', approved: '已批准：请购买', rejected: '已拒绝', not_chosen: '未选中' },
+    langName: '中文', voice: '语音', recording: '点击发送', micDenied: '无法使用麦克风。请在浏览器设置中允许麦克风。', tasksHintApproved: '报价已批准：请购买，然后标记为已购买。', tasksHintQuote: 'Mahmoud 医生需要规格和报价：打开并点击“添加报价”。', tasksHintNew: '新需求：找到最好的报价并添加。', original: '原文', allDone: '全部完成，谢谢！',
+  };
+  const merge = (base, over) => { const out = { ...base }; for (const [k, v] of Object.entries(over)) out[k] = v && typeof v === 'object' && !Array.isArray(v) ? merge(base[k] || {}, v) : v; return out; };
+  window.I18N.zh = merge(window.I18N.en, zh);
+  Object.assign(window.I18N.en, { langName: 'English', voice: 'Voice', recording: 'tap to send', micDenied: 'Microphone is blocked. Please allow it in the browser settings.', tasksHintApproved: 'Offer approved: buy it, then mark as bought.', tasksHintQuote: 'Dr. Mahmoud asks for specifications and a price offer: open and press "Add offer".', tasksHintNew: 'New request: find the best offer and add it as an offer.', original: 'Original' });
+  Object.assign(window.I18N.ar, { langName: 'عربي', voice: 'صوت', recording: 'دوس للإرسال', micDenied: 'المايك مقفول. اسمح بيه من إعدادات المتصفح.', original: 'الأصل' });
+})();

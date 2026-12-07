@@ -23,19 +23,70 @@ async function api(path, opts = {}) {
   if (!res.ok) throw Object.assign(new Error(data.error || 'error'), { data, status: res.status });
   return data;
 }
-async function upload(file) {
-  const r = await fetch('/api/upload', { method: 'POST', body: file, headers: { 'content-type': file.type || 'application/octet-stream' }, credentials: 'same-origin' });
-  if (!r.ok) throw new Error('upload');
-  return (await r.json()).file;
+// Phone photos are 3 to 8 MB. Shrink them on the phone first (to about 200 to 400 KB) so uploads from China are quick.
+async function shrinkImage(file) {
+  if (!/^image\/(jpeg|png|webp|heic|heif)$/i.test(file.type || '') || file.size < 350 * 1024) return file;
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((ok, bad) => { const i = new Image(); i.onload = () => ok(i); i.onerror = bad; i.src = url; });
+    const MAX = 1920, s = Math.min(1, MAX / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(img.naturalWidth * s)); c.height = Math.max(1, Math.round(img.naturalHeight * s));
+    const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height); ctx.drawImage(img, 0, 0, c.width, c.height);
+    const blob = await new Promise((ok) => c.toBlob(ok, 'image/jpeg', 0.82));
+    return blob && blob.size < file.size ? blob : file;
+  } catch { return file; } finally { URL.revokeObjectURL(url); }
+}
+function sendOnce(body, onProgress) {
+  return new Promise((ok, bad) => {
+    const x = new XMLHttpRequest();
+    x.open('POST', '/api/upload'); x.timeout = 10 * 60 * 1000;
+    x.setRequestHeader('content-type', body.type || 'application/octet-stream');
+    x.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total); };
+    x.onload = () => { if (x.status === 200) { try { return ok(JSON.parse(x.responseText).file); } catch { /* fall through */ } } bad(Object.assign(new Error('upload'), { status: x.status })); };
+    x.onerror = x.ontimeout = () => bad(new Error('network'));
+    x.send(body);
+  });
+}
+async function upload(file, onProgress) {
+  const body = await shrinkImage(file);
+  for (let tryNo = 1; ; tryNo++) { // the line from China drops sometimes, so try again up to 3 times
+    try { return await sendOnce(body, onProgress); }
+    catch (e) { if (e.status || tryNo >= 3) throw e; await new Promise((r) => setTimeout(r, 1500 * tryNo)); }
+  }
+}
+// Several files: shrink and send 2 at a time with a progress bar, then hand each one back in the order picked
+async function uploadMany(files, each) {
+  const total = files.length, prog = new Array(total).fill(0);
+  let sent = 0, failed = 0;
+  const bar = h('div', { class: 'upbar' }), fill = h('i'), txt = h('span');
+  bar.append(h('b', {}, fill), txt); document.body.append(bar);
+  const show = () => { const pct = Math.round(100 * prog.reduce((a, b) => a + b, 0) / total); fill.style.width = pct + '%'; txt.textContent = '⬆️ ' + T.uploading + ' ' + fmt(Math.min(sent + 1, total)) + '/' + fmt(total) + ' · ' + fmt(pct) + '%'; };
+  show();
+  const results = new Array(total); let next = 0;
+  const worker = async () => { while (next < total) { const i = next++; try { results[i] = await upload(files[i], (f) => { prog[i] = f; show(); }); } catch { results[i] = null; } prog[i] = 1; show(); } };
+  await Promise.all([worker(), worker()]);
+  for (let i = 0; i < total; i++) {
+    if (!results[i]) { failed++; continue; }
+    try { await each(results[i], files[i], i); } catch { failed++; }
+    sent++; show();
+  }
+  bar.remove();
+  if (failed) alertBox(T.upFail.replace('{n}', fmt(failed)));
+  return results.filter(Boolean);
 }
 const fileUrl = (f) => '/files/' + f.split('/').map(encodeURIComponent).join('/');
+const isAudio = (f) => /\.(weba|ogg|m4a)$/i.test(f || '');
 const isImg = (f) => /\.(jpe?g|png|webp|gif|heic)$/i.test(f || '');
+// Dr. Mahmoud sees Arabic; an agent sees Chinese unless they switched to English
+const LANG = () => !ME ? 'ar' : ME.role === 'owner' ? 'ar' : (ME.lang === 'en' ? 'en' : 'zh');
+const langT = () => I18N[LANG()];
 const fmt = (n, d = 0) => n == null || isNaN(n) ? '—' : Number(n).toLocaleString(ME && ME.role === 'owner' ? 'ar-EG' : 'en-US', { maximumFractionDigits: d });
-const when = (iso) => iso ? new Date(iso).toLocaleString(ME && ME.role === 'owner' ? 'ar-EG' : 'en-GB', { dateStyle: 'short', timeStyle: 'short' }) : '';
+const when = (iso) => iso ? new Date(iso).toLocaleString(ME && ME.role === 'owner' ? 'ar-EG' : LANG() === 'zh' ? 'zh-CN' : 'en-GB', { dateStyle: 'short', timeStyle: 'short' }) : '';
 const STATUS_COLOR = { requested: '#5C6668', bought: '#2459A6', domestic: '#5B3FA6', warehouse: '#B45309', photos: '#0E5E63', qc_ok: '#0E7C66', shipped: '#1B2426', arrived: '#0E7C66', rated: '#0E7C66' };
 const FLOW = ['requested', 'bought', 'domestic', 'warehouse', 'photos', 'qc_ok', 'shipped', 'arrived', 'rated'];
 const badge = (s) => h('span', { class: 'badge', style: `background:${STATUS_COLOR[s]}` }, T.status[s]);
-function pickFile(accept, cb) { const i = h('input', { type: 'file', accept, style: 'display:none', onchange: () => i.files[0] && cb(i.files[0]) }); document.body.append(i); i.click(); setTimeout(() => i.remove(), 60000); }
+function pickFile(accept, cb, multiple) { const i = h('input', { type: 'file', accept, multiple: multiple ? '' : null, style: 'display:none', onchange: () => i.files.length && cb(multiple ? [...i.files] : i.files[0]) }); document.body.append(i); i.click(); setTimeout(() => i.remove(), 60000); }
 function modal(...content) { const m = h('div', { class: 'modal', onclick: (e) => e.target === m && m.remove() }, h('div', { class: 'sheet' }, ...content)); document.body.append(m); return m; }
 
 // ---------- agents (Dr. Mahmoud can work with several) ----------
@@ -72,7 +123,8 @@ function agentPicker(checked, label) {
 }
 
 // Show each person the message in their own language (translation is filled in by the assistant)
-const msgText = (m) => ME.role === 'owner' ? (m.body_ar || m.body) : (m.body_en || m.body);
+const msgText = (m) => LANG() === 'ar' ? (m.body_ar || m.body) : LANG() === 'zh' ? (m.body_zh || m.body_en || m.body) : (m.body_en || m.body);
+const specFor = (it) => (LANG() === 'zh' && it.spec_request_zh) || it.spec_request_en || it.spec_request;
 
 // ---------- routing ----------
 const tabsFor = () => ME.role === 'owner' ? ['chat', 'items', 'suppliers', 'ledger', 'report'] : ['tasks', 'chat', 'items', 'ledger'];
@@ -89,12 +141,13 @@ async function boot() {
 }
 
 function shell(title, sub, body, extra) {
-  T = ME.role === 'owner' ? I18N.ar : I18N.en;
-  document.documentElement.lang = ME.role === 'owner' ? 'ar' : 'en';
+  T = langT();
+  document.documentElement.lang = LANG() === 'zh' ? 'zh-CN' : LANG();
   document.documentElement.dir = T.dir;
   const { page } = route();
   $app.replaceChildren(
     h('header', { class: 'top' }, h('div', { class: 'grow' }, h('h1', {}, title), sub ? h('div', { class: 'sub' }, sub) : null),
+      ME.role === 'agent' ? h('button', { class: 'btn small', onclick: async () => { const lang = LANG() === 'zh' ? 'en' : 'zh'; await api('/api/me/lang', { method: 'POST', body: { lang } }); ME.lang = lang; render(); } }, LANG() === 'zh' ? 'English' : '中文') : null,
       h('button', { class: 'btn small', onclick: async () => { await api('/api/logout', { method: 'POST' }); ME = null; render(); } }, T.logout)),
     h('main', {}, body),
     ...(extra ? [extra] : []),
@@ -106,7 +159,7 @@ async function render() {
   clearInterval(POLL); POLL = null;
   document.querySelectorAll('.modal').forEach(m => m.remove()); // a dialog left open must not cover the next page
   if (!ME) return renderLogin();
-  T = ME.role === 'owner' ? I18N.ar : I18N.en; // set before building the page body, not only in shell()
+  T = langT(); // set before building the page body, not only in shell()
   if (ME.pending) return renderPending();
   const { page, id } = route();
   if (ME.role === 'owner') setTimeout(devicesBanner, 0);
@@ -133,28 +186,28 @@ function renderLogin() {
   const err = h('div', { class: 'err' });
   const chips = h('div', { class: 'row' },
     h('button', { class: 'chip on', onclick: (e) => { role = 'owner'; sel(e); } }, 'د. محمود'),
-    h('button', { class: 'chip', onclick: (e) => { role = 'agent'; sel(e); } }, 'Agent'));
+    h('button', { class: 'chip', onclick: (e) => { role = 'agent'; sel(e); } }, 'Agent · 代理'));
   function sel(e) { chips.querySelectorAll('.chip').forEach(c => c.classList.remove('on')); e.target.classList.add('on'); }
   $app.replaceChildren(h('header', { class: 'top' }, h('h1', {}, 'متابعة الشراء من الصين · China Purchase Tracker')),
-    h('main', {}, h('div', { class: 'card' }, h('div', {}, 'من أنت؟ · Who are you?'), chips,
-      h('label', { for: 'pin' }, 'الرقم السري · PIN', pin), err,
+    h('main', {}, h('div', { class: 'card' }, h('div', {}, 'من أنت؟ · Who are you? · 你是谁？'), chips,
+      h('label', { for: 'pin' }, 'الرقم السري · PIN · 密码', pin), err,
       h('button', { class: 'btn primary', onclick: async () => {
         try { await api('/api/login', { method: 'POST', body: { role, pin: pin.value } }); ME = await api('/api/me'); location.hash = ''; render(); }
         catch (e) {
           err.textContent = e.status === 429 ? 'محاولات غلط كتير، جرّب بعد ' + Math.ceil((e.data.retry_after || 900) / 60) + ' دقيقة · Too many tries, wait ' + Math.ceil((e.data.retry_after || 900) / 60) + ' min'
             : 'الرقم السري غير صحيح · Wrong PIN';
         }
-      } }, 'دخول · Log in'))));
+      } }, 'دخول · Log in · 登录'))));
 }
 
 // ---------- new device waiting for Dr. Mahmoud's approval ----------
 function renderPending() {
   document.documentElement.dir = ME.role === 'owner' ? 'rtl' : 'ltr';
   const owner = ME.role === 'owner';
-  const text = ME.rejected ? (owner ? 'الجهاز ده اترفض.' : 'This device was not approved by Dr. Mahmoud.')
-    : (owner ? 'الجهاز ده جديد. افتح البرنامج من موبايلك المعتاد ووافق عليه من «التقرير».' : 'This is a new device. Dr. Mahmoud must approve it before you can use the app. Please ask him; this page opens by itself once he approves.');
-  $app.replaceChildren(h('header', { class: 'top' }, h('h1', {}, owner ? 'مستني الموافقة' : 'Waiting for approval')),
-    h('main', {}, h('div', { class: ME.rejected ? 'alert' : 'notice' }, h('div', { style: 'font-size:40px' }, ME.rejected ? '⛔' : '⏳'), h('div', {}, text)),
+  const text = ME.rejected ? (owner ? 'الجهاز ده اترفض.' : 'This device was not approved by Dr. Mahmoud.\n此设备未被 Mahmoud 医生批准。')
+    : (owner ? 'الجهاز ده جديد. افتح البرنامج من موبايلك المعتاد ووافق عليه من «التقرير».' : 'This is a new device. Dr. Mahmoud must approve it before you can use the app. Please ask him; this page opens by itself once he approves.\n这是新设备，需要 Mahmoud 医生批准后才能使用。请联系他，批准后此页面会自动打开。');
+  $app.replaceChildren(h('header', { class: 'top' }, h('h1', {}, owner ? 'مستني الموافقة' : 'Waiting for approval · 等待批准')),
+    h('main', {}, h('div', { class: ME.rejected ? 'alert' : 'notice' }, h('div', { style: 'font-size:40px' }, ME.rejected ? '⛔' : '⏳'), h('div', { style: 'white-space:pre-wrap' }, text)),
       h('button', { class: 'btn', onclick: async () => { await api('/api/logout', { method: 'POST' }).catch(() => {}); ME = null; render(); } }, owner ? 'خروج' : 'Log out')));
   POLL = setInterval(async () => { try { const me = await api('/api/me'); if (!me.pending) { ME = me; render(); } else if (me.rejected !== ME.rejected) { ME = me; render(); } } catch { /* offline */ } }, 5000);
 }
@@ -167,6 +220,35 @@ async function devicesBanner() {
     if (!n || !main || main.querySelector('.devbanner')) return;
     main.prepend(h('a', { href: '#/report', class: 'alert devbanner', style: 'text-decoration:none;display:block' }, '📱 ' + T.devPendingBanner.replace('{n}', fmt(n))));
   } catch { /* ignore */ }
+}
+
+// ---------- voice messages ----------
+// Tap 🎤 to start, tap again to send, ✕ to cancel. Recorded small (about 24 kbit/s), up to 3 minutes.
+function voiceButton(onDone) {
+  let rec = null, stream = null, chunks = [], timer = null, started = 0, cancelled = false;
+  const btn = h('button', { class: 'btn', 'aria-label': T.voice }, '🎤');
+  const cancel = h('button', { class: 'btn small', style: 'display:none', 'aria-label': T.cancel }, '✕');
+  const reset = () => { clearInterval(timer); if (stream) stream.getTracks().forEach(t => t.stop()); stream = rec = null; btn.classList.remove('rec'); btn.textContent = '🎤'; cancel.style.display = 'none'; };
+  const stop = (send) => { cancelled = !send; if (rec && rec.state !== 'inactive') rec.stop(); else reset(); };
+  const tick = () => { const s = Math.floor((Date.now() - started) / 1000); btn.textContent = '⏺ ' + Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') + ' · ' + T.recording; if (s >= 180) stop(true); };
+  btn.addEventListener('click', async () => {
+    if (rec) return stop(true);
+    if (!navigator.mediaDevices || !window.MediaRecorder) return alertBox(T.micDenied);
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); } catch { return alertBox(T.micDenied); }
+    const type = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/mp4', 'audio/webm'].find(t => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t));
+    rec = new MediaRecorder(stream, { ...(type ? { mimeType: type } : {}), audioBitsPerSecond: 24000 });
+    chunks = []; cancelled = false;
+    rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+    rec.onstop = () => {
+      const mime = (rec.mimeType || type || 'audio/webm').split(';')[0];
+      const blob = new Blob(chunks, { type: mime }), long = Date.now() - started;
+      reset();
+      if (!cancelled && blob.size && long > 700) onDone(blob);
+    };
+    rec.start(); started = Date.now(); btn.classList.add('rec'); cancel.style.display = ''; tick(); timer = setInterval(tick, 500);
+  });
+  cancel.addEventListener('click', () => stop(false));
+  return [btn, cancel];
 }
 
 // ---------- chat ----------
@@ -183,7 +265,8 @@ async function renderChat() {
   // Enter sends on a computer; on a phone Enter makes a new line and the Send button sends
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && matchMedia('(pointer:fine)').matches) { e.preventDefault(); sendText(); } });
   const composer = h('div', { class: 'composer' }, input, h('div', { class: 'row' },
-    h('button', { class: 'btn', 'aria-label': T.photo, onclick: () => pickFile('image/*', async (f) => { const file = await upload(f); await api('/api/messages', { method: 'POST', body: { file, body: '', agent_id: ag } }); await poll(); }) }, '📷'),
+    h('button', { class: 'btn', 'aria-label': T.photo, onclick: () => pickFile('image/*', async (fs) => { await uploadMany(fs, (file) => api('/api/messages', { method: 'POST', body: { file, body: '', agent_id: ag } })); await poll(); }, true) }, '📷'),
+    ...voiceButton(async (blob) => { await uploadMany([blob], (file) => api('/api/messages', { method: 'POST', body: { file, body: '', agent_id: ag } })); await poll(); }),
     ME.role === 'owner' ? h('button', { class: 'btn', onclick: () => newItemDialog(ag) }, '+ ' + T.newItem) : null,
     h('span', { class: 'grow' }), h('button', { class: 'btn primary', style: 'min-width:96px', onclick: sendText }, T.send)));
   const presence = h('div', { class: 'presence' });
@@ -198,13 +281,15 @@ async function renderChat() {
     } catch { /* offline */ }
   };
   showPresence();
+  // A picture that finishes loading makes the chat taller: stay at the bottom if you were there
+  const keepBottom = () => { if (document.body.scrollHeight - window.scrollY - window.innerHeight < 400) window.scrollTo(0, document.body.scrollHeight); };
   let tick = 0;
   async function poll() {
     // Re-read the last few messages too, so translations that arrive later replace the original text
     const msgs = await api('/api/messages?after=' + Math.max(0, LAST_MSG - 15) + (ag ? '&agent=' + ag : ''));
     let added = false;
     for (const m of msgs) {
-      const sig = m.id + '|' + (m.body_ar || '') + '|' + (m.body_en || '');
+      const sig = m.id + '|' + msgText(m);
       const old = shown.get(m.id);
       if (old && old.sig === sig) continue;
       if (!old) added = true;
@@ -212,7 +297,7 @@ async function renderChat() {
       const cls = m.by_role === 'system' ? 'system' : m.by_role === ME.role ? 'me' : 'them';
       const who = m.by_role === 'system' ? '🤖' : m.by_role === 'owner' ? T.owner : (ME.role === 'owner' ? agentNameOf(m.agent_id) : T.agent);
       const el = (h('div', { class: 'msg ' + cls },
-        m.file ? (isImg(m.file) ? h('img', { src: fileUrl(m.file), alt: '' }) : h('a', { href: fileUrl(m.file), target: '_blank' }, '📎')) : null,
+        m.file ? (isAudio(m.file) ? h('audio', { controls: true, preload: 'none', src: fileUrl(m.file), class: 'voice' }) : isImg(m.file) ? h('a', { href: fileUrl(m.file), target: '_blank' }, h('img', { loading: 'lazy', decoding: 'async', src: fileUrl(m.file), alt: '', onload: keepBottom })) : h('a', { href: fileUrl(m.file), target: '_blank' }, '📎')) : null,
         msgText(m) ? h('div', {}, msgText(m)) : null,
         m.by_role !== 'system' && m.by_role !== ME.role && msgText(m) !== m.body && m.body ? h('div', { class: 'muted', style: 'margin-top:4px' }, m.body) : null,
         m.item_id ? h('a', { href: '#/items/' + m.item_id }, '#' + m.item_id + ' ›') : null,
@@ -223,7 +308,8 @@ async function renderChat() {
     if (added) window.scrollTo(0, document.body.scrollHeight);
   }
   await poll();
-  POLL = setInterval(() => { poll(); if (++tick % 4 === 0) showPresence(); }, 4000);
+  let busy = false; // skip a round while the last one is still loading, or while the app is in the background
+  POLL = setInterval(async () => { if (busy || document.hidden) return; busy = true; try { await poll(); if (++tick % 4 === 0) await showPresence(); } catch { /* offline */ } finally { busy = false; } }, 4000);
 }
 
 function newItemDialog(ag) {
@@ -232,7 +318,7 @@ function newItemDialog(ag) {
   const title = h('input', { id: 'ni-title' }), qty = h('input', { id: 'ni-qty', type: 'number', min: '1', value: '1' }), link = h('input', { id: 'ni-link', type: 'url' });
   const prev = h('div', { class: 'thumb' }, T.photo);
   const m = modal(h('h2', { style: 'margin:0;font-size:17px' }, T.newItemTitle),
-    h('button', { class: 'btn', onclick: () => pickFile('image/*', async (f) => { file = await upload(f); prev.replaceChildren(h('img', { src: fileUrl(file), class: 'thumb', alt: '' })); }) }, '📷 ' + T.photo), prev,
+    h('button', { class: 'btn', onclick: () => pickFile('image/*', async (f) => { [file] = await uploadMany([f], () => {}); if (file) prev.replaceChildren(h('img', { loading: 'lazy', decoding: 'async', src: fileUrl(file), class: 'thumb', alt: '' })); }) }, '📷 ' + T.photo), prev,
     h('label', { for: 'ni-title' }, T.title, title), h('label', { for: 'ni-qty' }, T.qty, qty), h('label', { for: 'ni-link' }, T.link, link), pick,
     h('div', { class: 'row' }, h('button', { class: 'btn primary grow', onclick: async () => {
       if (!title.value.trim() && !file) return;
@@ -260,7 +346,7 @@ async function renderItems() {
 }
 function itemRow(i) {
   return h('a', { href: '#/items/' + i.id, class: 'card', style: 'flex-direction:row;align-items:center;text-decoration:none;color:inherit' },
-    i.image ? h('img', { class: 'thumb', src: fileUrl(i.image), alt: '' }) : h('div', { class: 'thumb' }, '#' + i.id),
+    i.image ? h('img', { loading: 'lazy', decoding: 'async', class: 'thumb', src: fileUrl(i.image), alt: '' }) : h('div', { class: 'thumb' }, '#' + i.id),
     h('div', { class: 'grow' }, h('div', { style: 'font-weight:600' }, '#' + i.id + ' · ' + i.title),
       h('div', { class: i.missing.length ? 'err' : 'muted' }, i.missing.length ? T.missingTitle + ': ' + i.missing.map(k => T.need[k]).join('، ') : (i.supplier ? i.supplier.name : '')),
       i.status === 'requested' ? h('div', { class: 'quotehint' }, quoteHint(i)) : null,
@@ -290,7 +376,7 @@ async function renderItem(id) {
     catch (e) { err.textContent = T.missingTitle + ': ' + (e.data.missing || []).map(k => T.need[k]).join('، '); }
   };
   const patch = async (body) => { await api('/api/items/' + id, { method: 'PATCH', body }); refresh(); };
-  const addProof = (type, accept) => pickFile(accept, async (f) => { const file = await upload(f); await api(`/api/items/${id}/proofs`, { method: 'POST', body: { type, file } }); refresh(); });
+  const addProof = (type, accept) => pickFile(accept, async (fs) => { await uploadMany(fs, (file) => api(`/api/items/${id}/proofs`, { method: 'POST', body: { type, file } })); refresh(); }, true);
   const field = (key, label, val, type = 'number') => { const i = h('input', { id: 'f-' + key, type, value: val ?? '', step: 'any' }); i.addEventListener('change', () => patch({ [key]: i.value })); return h('label', { for: 'f-' + key }, label, i); };
 
   // Missing requirements (what the app is asking the agent for)
@@ -309,7 +395,7 @@ async function renderItem(id) {
   // Proofs
   const proofBtns = ['payment', 'supplier_card', 'chat_screenshot', 'warehouse_photo', 'qc_media'].map(t => h('button', { class: 'btn small', onclick: () => addProof(t, 'image/*,video/*,application/pdf') }, '+ ' + T.proofType[t]));
   const proofs = h('div', { class: 'row', style: 'flex-wrap:wrap' }, it.proofs.map(p => h('div', { style: 'display:flex;flex-direction:column;align-items:center;font-size:11px;gap:2px;max-width:80px' },
-    p.file ? (isImg(p.file) ? h('a', { href: fileUrl(p.file), target: '_blank' }, h('img', { class: 'proofimg', src: fileUrl(p.file), alt: T.proofType[p.type] })) : h('a', { href: fileUrl(p.file), target: '_blank' }, '📎')) : h('a', { href: p.value, target: '_blank', rel: 'noopener' }, '🔗'),
+    p.file ? (isImg(p.file) ? h('a', { href: fileUrl(p.file), target: '_blank' }, h('img', { loading: 'lazy', decoding: 'async', class: 'proofimg', src: fileUrl(p.file), alt: T.proofType[p.type] })) : h('a', { href: fileUrl(p.file), target: '_blank' }, '📎')) : h('a', { href: p.value, target: '_blank', rel: 'noopener' }, '🔗'),
     T.proofType[p.type] || p.type)));
 
   // Costs
@@ -330,7 +416,7 @@ async function renderItem(id) {
     const owner = ME.role === 'owner';
     const rate = ME.settings && ME.settings.egp_per_rmb;
     const reqBox = (() => {
-      if (!owner || it.status !== 'requested') return it.spec_request ? h('div', { class: 'notice' }, h('b', {}, T.specRequest + ':'), h('div', { style: 'white-space:pre-wrap' }, (!owner && it.spec_request_en) || it.spec_request)) : null;
+      if (!owner || it.status !== 'requested') return it.spec_request ? h('div', { class: 'notice' }, h('b', {}, T.specRequest + ':'), h('div', { style: 'white-space:pre-wrap' }, owner ? it.spec_request : specFor(it))) : null;
       const ta = h('textarea', { id: 'q-req', rows: 3, placeholder: T.specRequestHint }, it.spec_request || '');
       const inv = (it.invited || []).map(x => x.id);
       const [pick, picked] = agentPicker(inv.length ? inv : [curAgent()], T.sendTo);
@@ -369,7 +455,7 @@ async function renderItem(id) {
         h('div', { style: 'white-space:pre-wrap' }, specs),
         owner && x.specs_ar ? h('details', {}, h('summary', { class: 'muted' }, 'English'), h('div', { style: 'white-space:pre-wrap', dir: 'ltr' }, x.specs)) : null,
         rows.map(([l, v]) => h('div', { class: 'row between' }, h('span', {}, l), h('b', {}, v))),
-        x.file ? (isImg(x.file) ? h('a', { href: fileUrl(x.file), target: '_blank' }, h('img', { src: fileUrl(x.file), style: 'width:100%;border-radius:10px', alt: '' })) : h('a', { href: fileUrl(x.file), target: '_blank' }, '📎 ' + T.attachment)) : null,
+        x.file ? (isImg(x.file) ? h('a', { href: fileUrl(x.file), target: '_blank' }, h('img', { loading: 'lazy', decoding: 'async', src: fileUrl(x.file), style: 'width:100%;border-radius:10px', alt: '' })) : h('a', { href: fileUrl(x.file), target: '_blank' }, '📎 ' + T.attachment)) : null,
         x.link ? h('a', { href: x.link, target: '_blank', rel: 'noopener' }, '🔗 ' + T.need.store_link) : null,
         x.decision_note ? h('div', { class: 'muted' }, T.note + ': ' + x.decision_note) : null,
         owner && x.status === 'offered' && it.status === 'requested' ? h('div', { class: 'row' },
@@ -396,13 +482,13 @@ async function renderItem(id) {
       field('domestic_ship_rmb', T.domShip, it.domestic_ship_rmb)),
     checks.length && act ? h('div', { class: 'card' }, h('b', {}, T.aiTitle), checks) : null,
     !act ? null : h('div', { class: 'card' }, h('b', {}, T.proofs), proofs, h('div', { class: 'row', style: 'flex-wrap:wrap' }, proofBtns)),
-    qc.length && it.image ? h('div', { class: 'card' }, h('b', {}, T.status.qc_ok), h('div', { class: 'grid2' }, h('img', { src: fileUrl(it.image), style: 'width:100%;border-radius:10px', alt: '' }), isImg(qc[qc.length - 1].file) ? h('img', { src: fileUrl(qc[qc.length - 1].file), style: 'width:100%;border-radius:10px', alt: '' }) : h('a', { href: fileUrl(qc[qc.length - 1].file), target: '_blank' }, '▶'))) : null,
+    qc.length && it.image ? h('div', { class: 'card' }, h('b', {}, T.status.qc_ok), h('div', { class: 'grid2' }, h('img', { loading: 'lazy', decoding: 'async', src: fileUrl(it.image), style: 'width:100%;border-radius:10px', alt: '' }), isImg(qc[qc.length - 1].file) ? h('img', { loading: 'lazy', decoding: 'async', src: fileUrl(qc[qc.length - 1].file), style: 'width:100%;border-radius:10px', alt: '' }) : h('a', { href: fileUrl(qc[qc.length - 1].file), target: '_blank' }, '▶'))) : null,
     !act ? null : h('div', { class: 'card' }, h('b', {}, T.cost), costRows.map(([l, v]) => h('div', { class: 'row between' }, h('span', {}, l), h('b', {}, v))),
       ME.role === 'owner' ? h('div', { class: 'grid2' }, field('intl_ship_egp', T.intl, it.intl_ship_egp), field('customs_egp', T.customs, it.customs_egp), field('sell_price_egp', T.sell, it.sell_price_egp)) : null),
     ME.role === 'owner' && ['arrived', 'rated'].includes(it.status) ? h('div', { class: 'card' }, h('b', {}, T.rating),
       h('div', { class: 'row' }, ['good', 'ok', 'bad'].map(r => h('button', { class: 'btn grow' + (it.rating === r ? ' primary' : ''), onclick: async () => { await api('/api/items/' + id, { method: 'PATCH', body: { rating: r } }); if (it.status === 'arrived') await api(`/api/items/${id}/status`, { method: 'POST', body: { to: 'rated' } }); refresh(); } }, T[r]))),
       field('rating_note', T.note, it.rating_note, 'text')) : null,
-    it.image ? h('img', { src: fileUrl(it.image), style: 'width:100%;border-radius:14px', alt: it.title }) : null,
+    it.image ? h('img', { loading: 'lazy', decoding: 'async', src: fileUrl(it.image), style: 'width:100%;border-radius:14px', alt: it.title }) : null,
     it.link ? h('a', { href: it.link, target: '_blank', rel: 'noopener' }, it.link) : null
   ]);
 }
@@ -422,10 +508,10 @@ function quoteDialog(it, done) {
   const fileLbl = h('span', { class: 'muted' });
   const err = h('div', { class: 'err' });
   const md = modal(h('b', {}, T.addOffer + ' · #' + it.id + ' ' + it.title),
-    it.spec_request ? h('div', { class: 'notice', style: 'white-space:pre-wrap' }, it.spec_request_en || it.spec_request) : null,
+    it.spec_request ? h('div', { class: 'notice', style: 'white-space:pre-wrap' }, specFor(it)) : null,
     lSpecs, h('div', { class: 'grid2' }, lPrice, lMoq), h('div', { class: 'grid2' }, lShip, lLead),
     h('div', { class: 'grid2' }, lSup, h('label', { for: 'o-pl' }, T.platform, pl)), lLink, lNote,
-    h('div', { class: 'row' }, h('button', { class: 'btn small', onclick: () => pickFile('image/*,application/pdf', async (fl) => { fileLbl.textContent = '…'; file = await upload(fl); fileLbl.textContent = '✓ ' + fl.name; }) }, '+ ' + T.photoOrPdf), fileLbl),
+    h('div', { class: 'row' }, h('button', { class: 'btn small', onclick: () => pickFile('image/*,application/pdf', async (fl) => { fileLbl.textContent = '…'; [file] = await uploadMany([fl], () => {}); fileLbl.textContent = file ? '✓ ' + fl.name : ''; }) }, '+ ' + T.photoOrPdf), fileLbl),
     err,
     h('div', { class: 'row' }, h('button', { class: 'btn primary grow', onclick: async () => {
       if (!specs.value.trim() || !price.value) { err.textContent = T.specsPriceRequired; return; }
@@ -444,8 +530,8 @@ async function renderTasks() {
   shell(T.tabs.tasks, todo.length + ' items need action', [
     todo.length ? todo.map(i => h('a', { href: '#/items/' + i.id, class: 'card', style: 'text-decoration:none;color:inherit' },
       h('div', { class: 'row between' }, h('b', {}, '#' + i.id + ' ' + i.title), badge(i.status)),
-      i.status === 'requested' ? h('div', {}, i.quotes.some(x => x.status === 'approved') ? 'Offer approved: buy it, then mark as bought.' : i.quote_requested_at ? 'Dr. Mahmoud asks for specifications and a price offer: open and press "Add offer".' + (i.spec_request ? '\n' + (i.spec_request_en || i.spec_request) : '') : 'New request: find the best offer and add it as an offer.') : null,
-      i.missing.length ? h('div', { class: 'err' }, T.missingTitle + ': ' + i.missing.map(k => T.need[k]).join(', ')) : null)) : h('div', { class: 'good' }, 'All done. Thank you!'),
+      i.status === 'requested' ? h('div', {}, i.quotes.some(x => x.status === 'approved') ? T.tasksHintApproved : i.quote_requested_at ? T.tasksHintQuote + (i.spec_request ? '\n' + specFor(i) : '') : T.tasksHintNew) : null,
+      i.missing.length ? h('div', { class: 'err' }, T.missingTitle + ': ' + i.missing.map(k => T.need[k]).join(', ')) : null)) : h('div', { class: 'good' }, T.allDone || 'All done. Thank you!'),
     h('div', { class: 'card' }, h('b', {}, T.notifications), notes.slice(0, 15).map(n => h('div', { class: 'muted', style: 'white-space:pre-wrap' }, when(n.created_at) + ' · ' + n.text)))
   ]);
 }

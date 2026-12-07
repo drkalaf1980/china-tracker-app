@@ -133,7 +133,7 @@ if [ "$USE_CADDY" = 1 ]; then
   mkdir -p /etc/caddy
   cat > /etc/caddy/Caddyfile <<EOF
 $DOMAIN {
-  encode gzip
+  encode zstd gzip
   request_body {
     max_size 30MB
   }

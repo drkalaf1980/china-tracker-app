@@ -44,21 +44,62 @@ async function call({ system, content, schema, effort = 'low', maxTokens = 4000 
 }
 
 const SYSTEM = `You assist Dr. Mahmoud, an importer in Egypt, who buys products in China through a sourcing agent paid 5% commission on all purchases and shipping.
-Dr. Mahmoud writes Egyptian Arabic. The agent writes English (sometimes Chinese).
+Dr. Mahmoud writes Egyptian Arabic. The agents write Chinese or English.
 Be factual. When you are unsure, say so plainly instead of guessing.`;
 
 // ---- translation ----
+// With an Anthropic key, Claude translates (best with Egyptian Arabic, keeps prices and numbers).
+// Without one, a free public service (MyMemory) is used, which is weaker and limited to a few thousand characters a day.
 const TRANSLATION_SCHEMA = {
   type: 'object', additionalProperties: false,
-  properties: { arabic: { type: 'string' }, english: { type: 'string' } },
-  required: ['arabic', 'english'],
+  properties: { arabic: { type: 'string' }, english: { type: 'string' }, chinese: { type: 'string' } },
+  required: ['arabic', 'english', 'chinese'],
 };
-async function translate(text) {
-  return call({
-    system: SYSTEM + '\nTranslate chat messages between the two people. Keep product names, numbers, prices, units, links and order numbers (#12) exactly. Return both an Arabic (Egyptian, simple) and an English version; if the input is already in one language, return it unchanged in that field.',
-    content: [{ type: 'text', text }],
-    schema: TRANSLATION_SCHEMA,
-  });
+const FREE_CODE = { arabic: 'ar', english: 'en', chinese: 'zh-CN' };
+const detect = (t) => /[\u0600-\u06FF]/.test(t) ? 'ar' : /[\u3400-\u9FFF]/.test(t) ? 'zh-CN' : 'en';
+// The free service takes at most 500 bytes per request: cut at line or sentence ends
+function chunks(text, max = 450) {
+  const out = []; let cur = '';
+  for (const piece of text.split(/(?<=[\n.!?؟。！？])/)) {
+    for (let p = piece; p; ) {
+      let take = p;
+      while (Buffer.byteLength(take) > max) take = take.slice(0, Math.floor(take.length * 0.8));
+      if (Buffer.byteLength(cur + take) > max && cur) { out.push(cur); cur = ''; }
+      cur += take; p = p.slice(take.length);
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+let freeBlockedUntil = 0;
+async function freeOne(text, from, to) {
+  if (Date.now() < freeBlockedUntil) return null;
+  const parts = [];
+  for (const c of chunks(text)) {
+    if (!c.trim()) { parts.push(c); continue; }
+    const url = (process.env.FREE_TRANSLATE_URL || 'https://api.mymemory.translated.net/get') + '?q=' + encodeURIComponent(c) + '&langpair=' + from + '|' + to;
+    const r = await fetch(url, { signal: AbortSignal.timeout(12000) }).then(x => x.json()).catch(() => null);
+    const t = r && r.responseData && r.responseData.translatedText;
+    if (!r || Number(r.responseStatus) !== 200 || !t || /MYMEMORY WARNING|QUERY LENGTH LIMIT/i.test(t)) {
+      if (r && (Number(r.responseStatus) === 429 || /MYMEMORY WARNING/i.test(t || ''))) freeBlockedUntil = Date.now() + 3600 * 1000; // daily limit reached: rest for an hour
+      return null;
+    }
+    parts.push(t + (/\s$/.test(c) ? c.match(/\s+$/)[0] : ''));
+  }
+  return parts.join('').trim();
+}
+// want: which of arabic / english / chinese are needed (Claude always returns all three)
+async function translate(text, want = ['arabic', 'english', 'chinese']) {
+  if (enabled) {
+    return call({
+      system: SYSTEM + '\nTranslate chat messages between the people. Keep product names, numbers, prices, units, links and order numbers (#12) exactly. Return an Arabic (Egyptian, simple), an English and a Simplified Chinese version; if the input is already in one of those languages, return it unchanged in that field.',
+      content: [{ type: 'text', text }],
+      schema: TRANSLATION_SCHEMA,
+    });
+  }
+  const from = detect(text), out = {};
+  for (const k of want) out[k] = FREE_CODE[k] === from ? text : await freeOne(text, from, FREE_CODE[k]);
+  return out;
 }
 
 // ---- payment / supplier proof check ----
@@ -129,4 +170,4 @@ async function answer(question, snapshot, lang) {
   });
 }
 
-module.exports = { enabled, MODEL, translate, checkProof, compareQC, answer };
+module.exports = { enabled, MODEL, translate, detect, chunks, checkProof, compareQC, answer };

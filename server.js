@@ -51,7 +51,7 @@ if (/role TEXT UNIQUE/.test((q1sql("SELECT sql FROM sqlite_master WHERE name='us
     DROP TABLE users; ALTER TABLE users_v2 RENAME TO users; COMMIT;`);
 }
 // Columns added after the first release
-for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTEGER'], ['ledger', 'agent_id INTEGER'], ['quotes', 'agent_id INTEGER'], ['notifications', 'user_id INTEGER'], ['users', 'last_seen TEXT'], ['users', 'pin_weak INTEGER'], ['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT']]) {
+for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTEGER'], ['ledger', 'agent_id INTEGER'], ['quotes', 'agent_id INTEGER'], ['notifications', 'user_id INTEGER'], ['users', 'last_seen TEXT'], ['users', 'pin_weak INTEGER'], ['users', 'lang TEXT'], ['messages', 'body_zh TEXT'], ['quotes', 'specs_zh TEXT'], ['items', 'spec_request_zh TEXT'], ['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT']]) {
   try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${c}`); } catch { /* already there */ }
 }
 const now = () => new Date().toISOString();
@@ -183,7 +183,7 @@ function userFrom(req, res) {
     s = q1('SELECT s.*, d.status FROM sessions s LEFT JOIN devices d ON d.id=s.device_id WHERE s.token_hash=?', sha(tok));
   }
   if (!s || s.expires_at < now() || !s.status) { if (s) run('DELETE FROM sessions WHERE token_hash=?', s.token_hash); return null; }
-  const u = q1('SELECT id,role,name,last_seen,pin_weak FROM users WHERE id=? AND active=1', s.user_id);
+  const u = q1('SELECT id,role,name,last_seen,pin_weak,lang FROM users WHERE id=? AND active=1', s.user_id);
   if (!u) return null;
   u.pending = s.status !== 'approved';
   u.rejected = s.status === 'rejected';
@@ -397,9 +397,12 @@ setInterval(() => {
 // ---------- AI hooks (run in the background; the app works without them) ----------
 const AI_PREFIX = /^\s*@(ai|مساعد|المساعد)(?=[\s:,،]|$)[:,،]?\s*/i;
 function bg(label, fn) { if (!ai.enabled) return; fn().catch(e => console.error('[ai]', label, e.message)); }
+// Translation runs with or without the AI key (free service when there is no key)
+function tr(label, fn) { fn().catch(e => console.error('[translate]', label, e.message)); }
+const langOf = (userId) => ((q1('SELECT lang FROM users WHERE id=?', userId) || {}).lang === 'en' ? 'english' : 'chinese');
 
 function aiOnMessage(msgId, role, text, agentId = null, user = null) {
-  if (AI_PREFIX.test(text)) {
+  if (ai.enabled && AI_PREFIX.test(text)) {
     return bg('answer', async () => {
       const snapshot = q('SELECT * FROM items ORDER BY id DESC LIMIT 200').filter(i => !user || canSee(user, i)).map(i => itemView(i, user)).map(i => ({ agent: i.agent_name, id: i.id, title: i.title, qty: i.qty, status: i.status, missing: i.missing, supplier: i.supplier && i.supplier.name, unit_price_rmb: i.unit_price_rmb, costs: i.costs, created_at: i.created_at, bought_at: i.bought_at, warehouse_at: i.warehouse_at, rating: i.rating }));
       const lang = role === 'owner' ? 'ar' : 'en';
@@ -407,9 +410,11 @@ function aiOnMessage(msgId, role, text, agentId = null, user = null) {
       if (lang === 'ar') sysMsg(reply, null, reply, agentId); else sysMsg(reply, null, null, agentId);
     });
   }
-  bg('translate', async () => {
-    const t = await ai.translate(text);
-    run('UPDATE messages SET body_ar=?, body_en=? WHERE id=?', t.arabic, t.english, msgId);
+  // Dr. Mahmoud's Arabic goes to the agent in their language; the agent's Chinese or English comes to him in Arabic
+  const want = role === 'owner' ? [langOf(agentId)] : ['arabic'];
+  tr('message', async () => {
+    const t = await ai.translate(text, want);
+    if (t) run('UPDATE messages SET body_ar=COALESCE(?,body_ar), body_en=COALESCE(?,body_en), body_zh=COALESCE(?,body_zh) WHERE id=?', t.arabic || null, t.english || null, t.chinese || null, msgId);
   });
 }
 
@@ -490,18 +495,24 @@ function fileLooksLike(ext, b) {
     case '.gif': return at(0, 'GIF8');
     case '.webp': return at(0, 'RIFF') && at(8, 'WEBP');
     case '.pdf': return at(0, '%PDF-');
-    case '.heic': case '.mp4': return at(4, 'ftyp');
+    case '.heic': case '.mp4': case '.m4a': return at(4, 'ftyp');
+    case '.weba': return b[0] === 0x1A && b[1] === 0x45 && b[2] === 0xDF && b[3] === 0xA3; // WebM / Matroska
+    case '.ogg': return at(0, 'OggS');
     case '.mov': return ['ftyp', 'moov', 'mdat', 'wide', 'free', 'skip', 'pnot'].some(x => at(4, x));
     default: return false;
   }
 }
-const EXT = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif', 'image/heic': '.heic', 'video/mp4': '.mp4', 'video/quicktime': '.mov', 'application/pdf': '.pdf' };
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.heic': 'image/heic', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.pdf': 'application/pdf' };
+const EXT = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif', 'image/heic': '.heic', 'video/mp4': '.mp4', 'video/quicktime': '.mov', 'application/pdf': '.pdf', 'audio/webm': '.weba', 'audio/ogg': '.ogg', 'audio/mp4': '.m4a', 'audio/x-m4a': '.m4a', 'audio/aac': '.m4a' };
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.heic': 'image/heic', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.pdf': 'application/pdf', '.weba': 'audio/webm', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4' };
 
-function serveFile(res, file, cache = 'no-cache') {
+// Phones keep a copy and only ask "has it changed?" (304, no body) instead of downloading again
+function serveFile(res, file, cache = 'no-cache', req = null) {
   fs.stat(file, (err, st) => {
     if (err || !st.isFile()) { res.writeHead(404); return res.end('not found'); }
-    res.writeHead(200, { 'content-type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream', 'content-length': st.size, 'cache-control': cache, 'x-content-type-options': 'nosniff' });
+    const etag = `W/"${st.size.toString(36)}-${Math.floor(st.mtimeMs).toString(36)}"`;
+    const head = { 'content-type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream', 'cache-control': cache, etag, 'last-modified': st.mtime.toUTCString(), 'x-content-type-options': 'nosniff' };
+    if (req && req.headers['if-none-match'] === etag) { res.writeHead(304, head); return res.end(); }
+    res.writeHead(200, { ...head, 'content-length': st.size });
     fs.createReadStream(file).pipe(res);
   });
 }
@@ -539,7 +550,7 @@ async function api(req, res, url, user) {
     if (p === '/api/me') return send(res, 200, { role, name: user.name, pending: true, rejected: user.rejected });
     return send(res, 403, { error: 'pending_approval' });
   }
-  const pubUser = { id: user.id, role, name: user.name, pin_weak: !!user.pin_weak };
+  const pubUser = { id: user.id, role, name: user.name, pin_weak: !!user.pin_weak, lang: user.lang || (role === 'agent' ? 'zh' : 'ar') };
 
   if (p === '/api/me') return send(res, 200, { ...pubUser, ai: ai.enabled,
     pending_devices: role === 'owner' ? q1("SELECT COUNT(*) n FROM devices WHERE status='pending'").n : undefined, commission: role === 'agent' ? commissionFor(user.id) : undefined,
@@ -547,6 +558,12 @@ async function api(req, res, url, user) {
     settings: { commission: defaultCommission(), egp_per_rmb: Number(getSetting('egp_per_rmb')) } });
 
   // ---- change my own PIN ----
+  if (p === '/api/me/lang' && m === 'POST') { // an agent picks Chinese or English for the app
+    const { lang } = await json(req);
+    if (role !== 'agent' || !['zh', 'en'].includes(lang)) return send(res, 400, { error: 'bad_lang' });
+    run('UPDATE users SET lang=? WHERE id=?', lang, user.id);
+    return send(res, 200, { lang });
+  }
   if (p === '/api/me/pin' && m === 'POST') {
     const b = await json(req);
     const ip = clientIp(req);
@@ -656,7 +673,7 @@ async function api(req, res, url, user) {
       return send(res, 200, { ok: true, item_id: itemId });
     }
     if (itemId) { const it = q1('SELECT * FROM items WHERE id=?', itemId); if (!it || !canSee(user, it)) itemId = null; }
-    const mi = run('INSERT INTO messages(by_role,kind,body,file,item_id,agent_id,created_at) VALUES(?,?,?,?,?,?,?)', role, b.file ? 'image' : 'text', b.body || '', b.file || null, itemId, here, now());
+    const mi = run('INSERT INTO messages(by_role,kind,body,file,item_id,agent_id,created_at) VALUES(?,?,?,?,?,?,?)', role, b.file ? (/\.(weba|ogg|m4a)$/.test(b.file) ? 'voice' : 'image') : 'text', b.body || '', b.file || null, itemId, here, now());
     if (b.body) aiOnMessage(Number(mi.lastInsertRowid), role, String(b.body), here, user);
     return send(res, 200, { ok: true, item_id: itemId });
   }
@@ -735,8 +752,8 @@ async function api(req, res, url, user) {
     // Which agents: the ones picked now, else the ones the request already went to
     const to = qb.agent_ids && qb.agent_ids.length ? pickAgents(qb.agent_ids) : (invitedOf(id).length ? invitedOf(id) : pickAgents(null));
     invite(id, to);
-    run('UPDATE items SET spec_request=?, spec_request_en=NULL, quote_requested_at=?, updated_at=? WHERE id=?', text || null, now(), now(), id);
-    if (text) bg('request-translate', async () => { const t = await ai.translate(text); if (t) run('UPDATE items SET spec_request_en=? WHERE id=?', t.english, id); });
+    run('UPDATE items SET spec_request=?, spec_request_en=NULL, spec_request_zh=NULL, quote_requested_at=?, updated_at=? WHERE id=?', text || null, now(), now(), id);
+    if (text) tr('request', async () => { const t = await ai.translate(text, ['chinese', 'english']); if (t) run('UPDATE items SET spec_request_en=?, spec_request_zh=? WHERE id=?', t.english || null, t.chinese || null, id); });
     for (const a of to) {
       if (text) {
         const mi = run('INSERT INTO messages(by_role,kind,body,item_id,agent_id,created_at) VALUES(?,?,?,?,?,?)', role, 'text', text, id, a, now());
@@ -763,8 +780,8 @@ async function api(req, res, url, user) {
     const n = quotesOf(id).length;
     sysMsg(`#${id} ${item.title}: your offer was sent (¥${b.unit_price_rmb}). Waiting for Dr. Mahmoud's approval.`, id, `#${id} ${item.title}: وصل عرض سعر رقم ${n} من ${agentName(qAgent)} (¥${b.unit_price_rmb}). افتح المنتج ووافق أو ارفض.`, qAgent);
     if (role === 'agent') notifyOwner(`#${id} ${item.title}: عرض سعر جديد من ${user.name} ¥${b.unit_price_rmb}`, id);
-    bg('quote-translate', async () => {
-      const t = await ai.translate(String(b.specs) + (b.note ? '\n' + b.note : ''));
+    tr('quote', async () => {
+      const t = await ai.translate(String(b.specs) + (b.note ? '\n' + b.note : ''), ['arabic']);
       if (t) run('UPDATE quotes SET specs_ar=? WHERE id=?', t.arabic, qid);
     });
     return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id), user));
@@ -901,7 +918,7 @@ const server = http.createServer(async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'no-referrer');
-    res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=(), payment=()');
+    res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(self), camera=(), payment=()');
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
     res.setHeader('Content-Security-Policy', CSP);
     if (isHttps(req)) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
@@ -920,12 +937,12 @@ const server = http.createServer(async (req, res) => {
       const file = inside(UPLOAD_DIR, decodeURIComponent(url.pathname.slice(7)));
       if (!file) { res.writeHead(400); return res.end(); }
       if (!/\.pdf$/i.test(file)) res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox");
-      return serveFile(res, file, 'private, max-age=31536000, immutable');
+      return serveFile(res, file, 'private, max-age=31536000, immutable', req);
     }
     const rel = decodeURIComponent(url.pathname).replace(/^[/\\]+/, '') || 'index.html';
     const file = inside(PUBLIC_DIR, rel);
-    if (!file || !fs.existsSync(file)) return serveFile(res, path.join(PUBLIC_DIR, 'index.html'));
-    return serveFile(res, file);
+    if (!file || !fs.existsSync(file)) return serveFile(res, path.join(PUBLIC_DIR, 'index.html'), 'no-cache', req);
+    return serveFile(res, file, 'no-cache', req);
   } catch (e) {
     if (e.code !== 400 && e.code !== 413) console.error(e);
     if (!res.headersSent) send(res, e.code === 413 ? 413 : e.code === 400 ? 400 : 500, { error: e.code === 413 ? 'too_large' : e.code === 400 ? 'bad_request' : 'server_error' });
