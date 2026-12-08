@@ -112,6 +112,9 @@ const agentName = (id) => (agentById(id) || {}).name || 'Agent';
 const defaultCommission = () => Number(getSetting('commission', '0.05'));
 const commissionFor = (agentId) => { const a = agentById(agentId); return a && a.commission != null ? a.commission : defaultCommission(); };
 
+// One-time: put goods and domestic shipping of every ordered item into the account (runs after startup)
+setImmediate(() => { if (getSetting('ledger_sync_v2')) return; QUIET_MONEY = true; for (const it of q("SELECT id FROM items WHERE status!='requested'")) { try { syncItemMoney(it.id); } catch (e) { console.error('[ledger sync]', e.message); } } setSetting('ledger_sync_v2', '1'); QUIET_MONEY = false; });
+
 // One-time move of version-1 data to the first agent
 if (!getSetting('multi_agent_migrated')) {
   const first = q1("SELECT id FROM users WHERE role='agent' ORDER BY id LIMIT 1");
@@ -325,10 +328,10 @@ function itemView(item, user) {
 }
 
 // Each agent has their own conversation with Dr. Mahmoud (messages.agent_id)
-function sysMsg(body, item_id = null, body_ar = null, agent_id = null) {
+function sysMsg(body, item_id = null, body_ar = null, agent_id = null, body_zh = null) {
   if (agent_id == null && item_id) agent_id = (q1('SELECT agent_id FROM items WHERE id=?', item_id) || {}).agent_id;
-  if (agent_id == null && item_id) { for (const a of invitedOf(item_id)) sysMsg(body, item_id, body_ar, a); return; }
-  run('INSERT INTO messages(by_role,kind,body,body_ar,item_id,agent_id,created_at) VALUES(?,?,?,?,?,?,?)', 'system', 'system', body, body_ar, item_id, agent_id, now());
+  if (agent_id == null && item_id) { for (const a of invitedOf(item_id)) sysMsg(body, item_id, body_ar, a, body_zh); return; }
+  run('INSERT INTO messages(by_role,kind,body,body_ar,body_zh,item_id,agent_id,created_at) VALUES(?,?,?,?,?,?,?,?)', 'system', 'system', body, body_ar, body_zh, item_id, agent_id, now());
 }
 function notify(userId, text, item_id = null) {
   if (!userId) return;
@@ -336,6 +339,45 @@ function notify(userId, text, item_id = null) {
   run('INSERT INTO notifications(role,user_id,item_id,text,created_at) VALUES(?,?,?,?,?)', u ? u.role : 'agent', userId, item_id, text, now());
 }
 const notifyOwner = (text, item_id = null) => notify(OWNER_ID(), text, item_id);
+
+// ---------- money with each agent (in RMB) ----------
+// balance = transfers that arrived - (purchases + domestic shipping) - commission on them.
+// Below zero means the agent paid from their own money and Dr. Mahmoud owes them that amount.
+const r2 = (x) => Math.round(x * 100) / 100;
+function balanceOf(agentId) {
+  const t = q1("SELECT COALESCE(SUM(CASE WHEN kind='transfer_in' THEN amount_rmb END),0) sent, COALESCE(SUM(CASE WHEN kind='expense' THEN amount_rmb END),0) spent FROM ledger WHERE agent_id=?", agentId);
+  const commission = t.spent * commissionFor(agentId);
+  return { sent: r2(t.sent), spent: r2(t.spent), commission: r2(commission), balance: r2(t.sent - t.spent - commission) };
+}
+// Tell both sides when the agent starts paying from their own money
+let QUIET_MONEY = false;
+function balanceChanged(agentId, before) {
+  if (QUIET_MONEY) return;
+  const after = balanceOf(agentId).balance;
+  if (after < 0 && after < before - 0.005) {
+    const owed = fmtRmb(-after);
+    notifyOwner(`💸 ${agentName(agentId)} دفع من جيبه، ليه عندك ${owed} ¥. محتاج تحوّل له.`);
+    sysMsg(`💸 Balance is below zero: you paid ${owed} ¥ from your own money. Dr. Mahmoud owes you ${owed} ¥.`, null, `💸 الرصيد خلص: ${agentName(agentId)} دفع ${owed} ¥ من جيبه. ليه عندك ${owed} ¥.`, agentId, `💸 余额不足：你自己垫付了 ${owed} ¥。Mahmoud 医生欠你 ${owed} ¥。`);
+  }
+}
+const fmtRmb = (x) => r2(x).toLocaleString('en-US');
+// Keep an ordered item's money in the account: goods (price x qty) and domestic shipping, one entry each, updated when they change
+function syncItemMoney(itemId) {
+  const it = q1('SELECT * FROM items WHERE id=?', itemId);
+  if (!it || !it.agent_id) return;
+  const before = balanceOf(it.agent_id).balance;
+  const ordered = it.status !== 'requested';
+  const want = { purchase: ordered && it.unit_price_rmb != null ? r2(it.unit_price_rmb * (it.qty || 1)) : 0, domestic: ordered && it.domestic_ship_rmb ? r2(it.domestic_ship_rmb) : 0 };
+  let changed = false;
+  for (const [note, amount] of Object.entries(want)) {
+    const rows = q("SELECT * FROM ledger WHERE kind='expense' AND item_id=? AND note=? ORDER BY id", itemId, note);
+    if (!amount) { if (rows.length) { run("DELETE FROM ledger WHERE kind='expense' AND item_id=? AND note=?", itemId, note); changed = true; } continue; }
+    if (!rows.length) { run('INSERT INTO ledger(kind,item_id,amount_rmb,note,by_role,agent_id,created_at) VALUES(?,?,?,?,?,?,?)', 'expense', itemId, amount, note, 'system', it.agent_id, now()); changed = true; continue; }
+    if (rows.length > 1) run("DELETE FROM ledger WHERE kind='expense' AND item_id=? AND note=? AND id!=?", itemId, note, rows[0].id);
+    if (Math.abs(rows[0].amount_rmb - amount) > 0.001 || rows[0].agent_id !== it.agent_id || rows.length > 1) { run('UPDATE ledger SET amount_rmb=?, agent_id=? WHERE id=?', amount, it.agent_id, rows[0].id); changed = true; }
+  }
+  if (changed) balanceChanged(it.agent_id, before);
+}
 
 // ---------- daily reminders ----------
 const LABEL_EN = { quote: 'specifications and price offer', approved_quote: "Dr. Mahmoud's approval of an offer", supplier: 'supplier details', store_link: 'supplier store link', payment: 'order page or payment receipt', supplier_card: "supplier's shop page / business card (direct transfer)", price: 'unit price', tracking_no: 'domestic tracking number', warehouse_photo: 'warehouse photos', qc_media: 'photos/video from all sides before shipping' };
@@ -698,6 +740,7 @@ async function api(req, res, url, user) {
         run(`UPDATE items SET ${k}=?, updated_at=? WHERE id=?`, numeric.has(k) ? num(v) : (v === '' ? null : String(v)), now(), id);
         if (k === 'tracking_no' && v) run('UPDATE items SET tracking_updated_at=? WHERE id=?', now(), id);
       }
+      if (['unit_price_rmb', 'qty', 'domestic_ship_rmb'].some(k => k in b)) syncItemMoney(id);
       if (b.supplier && (role === 'agent' || role === 'owner')) {
         const s = b.supplier;
         const info = run('INSERT INTO suppliers(name,platform,link,contact,created_at) VALUES(?,?,?,?,?)', s.name || '', s.platform || '', s.link || '', s.contact || '', now());
@@ -733,10 +776,7 @@ async function api(req, res, url, user) {
     const need = gate(item, to, proofsOf(id));
     if (need.length) return send(res, 409, { error: 'missing', missing: need });
     run(`UPDATE items SET status=?, updated_at=?${STAMP[to] ? `, ${STAMP[to]}=?` : ''} WHERE id=?`, ...(STAMP[to] ? [to, now(), now(), id] : [to, now(), id]));
-    if (to === 'bought' && item.unit_price_rmb != null) {
-      const goods = item.unit_price_rmb * (item.qty || 1);
-      run('INSERT INTO ledger(kind,item_id,amount_rmb,note,by_role,agent_id,created_at) VALUES(?,?,?,?,?,?,?)', 'expense', id, goods, 'purchase', role, item.agent_id, now());
-    }
+    if (to === 'bought') syncItemMoney(id);
     sysMsg(`#${id} ${item.title}: status → ${to}`, id, `#${id} ${item.title}: ${STATUS_AR[to]}`);
     if (role === 'agent') notifyOwner(`#${id} ${item.title}: ${STATUS_AR[to]} (${user.name})`, id);
     return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id), user));
@@ -834,24 +874,42 @@ async function api(req, res, url, user) {
     }).filter(Boolean));
   }
 
+  if (p === '/api/balance' && m === 'GET') return send(res, 200, { agent_id: convo(url.searchParams.get('agent')), ...balanceOf(convo(url.searchParams.get('agent'))) });
   if (p === '/api/ledger' && m === 'GET') {
-    // Each agent has their own account
+    // Each agent has their own account; each line also shows the balance right after it
     const ag = convo(url.searchParams.get('agent'));
-    const rows = q('SELECT l.*, i.title FROM ledger l LEFT JOIN items i ON i.id=l.item_id WHERE l.agent_id=? ORDER BY l.id DESC', ag);
     const c = commissionFor(ag);
-    const sent = rows.filter(x => x.kind === 'transfer_in').reduce((a, x) => a + x.amount_rmb, 0);
-    const spent = rows.filter(x => x.kind === 'expense').reduce((a, x) => a + x.amount_rmb, 0);
-    const commission = spent * c;
+    const rows = q('SELECT l.*, i.title FROM ledger l LEFT JOIN items i ON i.id=l.item_id WHERE l.agent_id=? ORDER BY l.created_at, l.id', ag);
+    let run_ = 0;
+    for (const x of rows) { run_ += x.kind === 'transfer_in' ? x.amount_rmb : -x.amount_rmb * (1 + c); x.after = r2(run_); x.with_commission = x.kind === 'expense' ? r2(x.amount_rmb * (1 + c)) : x.amount_rmb; }
+    rows.reverse();
     const unproven = q("SELECT i.id, i.title FROM items i WHERE i.agent_id=? AND i.status!='requested' AND NOT EXISTS (SELECT 1 FROM proofs p WHERE p.item_id=i.id AND p.type='payment')", ag);
-    return send(res, 200, { agent_id: ag, agent_name: agentName(ag), commission_rate: c, rows, sent, spent, commission, balance: sent - spent - commission, unproven });
+    return send(res, 200, { agent_id: ag, agent_name: agentName(ag), commission_rate: c, rows, ...balanceOf(ag), unproven });
   }
   if (p === '/api/ledger' && m === 'POST') {
     const b = await json(req);
+    const amount = r2(Number(b.amount_rmb));
+    if (!(amount > 0) || amount > 10000000) return send(res, 400, { error: 'bad_amount' });
     const kind = role === 'owner' && b.kind === 'transfer_in' ? 'transfer_in' : 'expense';
     let ag = convo(b.agent_id);
     if (b.item_id) { const it = q1('SELECT * FROM items WHERE id=?', b.item_id); if (!it || !canAct(user, it)) return send(res, 403, { error: 'not_your_order' }); ag = it.agent_id || ag; }
-    run('INSERT INTO ledger(kind,item_id,amount_rmb,note,file,by_role,agent_id,created_at) VALUES(?,?,?,?,?,?,?,?)', kind, b.item_id || null, Number(b.amount_rmb) || 0, b.note || '', b.file || null, role, ag, now());
-    if (kind === 'expense' && b.item_id && b.note === 'domestic shipping') run('UPDATE items SET domestic_ship_rmb=COALESCE(domestic_ship_rmb,0)+? WHERE id=?', Number(b.amount_rmb) || 0, b.item_id);
+    const before = balanceOf(ag).balance;
+    const note = String(b.note || '').slice(0, 300);
+    run('INSERT INTO ledger(kind,item_id,amount_rmb,note,file,by_role,agent_id,created_at) VALUES(?,?,?,?,?,?,?,?)', kind, b.item_id || null, amount, note, b.file || null, role, ag, now());
+    if (kind === 'transfer_in') {
+      const bal = balanceOf(ag).balance;
+      const after = bal < 0 ? { en: `still owed to you: ${fmtRmb(-bal)} ¥`, ar: `لسه ليه عندك ${fmtRmb(-bal)} ¥`, zh: `仍欠你 ${fmtRmb(-bal)} ¥` } : { en: `balance now ${fmtRmb(bal)} ¥`, ar: `الرصيد عنده دلوقتي ${fmtRmb(bal)} ¥`, zh: `当前余额 ${fmtRmb(bal)} ¥` };
+      sysMsg(`💰 Dr. Mahmoud added a transfer that reached you: +${fmtRmb(amount)} ¥ (${after.en}).${note ? ' Note: ' + note : ''}`, null, `💰 سجّلت تحويل وصل لـ ${agentName(ag)}: +${fmtRmb(amount)} ¥ (${after.ar}).`, ag, `💰 Mahmoud 医生记录了一笔到账转账：+${fmtRmb(amount)} ¥（${after.zh}）。${note ? '备注：' + note : ''}`);
+      notify(ag, `💰 +${fmtRmb(amount)} ¥ (${after.en})`);
+    } else balanceChanged(ag, before);
+    return send(res, 200, { ok: true });
+  }
+  // Dr. Mahmoud can delete a transfer he entered by mistake
+  if ((r = /^\/api\/ledger\/(\d+)$/.exec(p)) && m === 'DELETE' && role === 'owner') {
+    const row = q1("SELECT * FROM ledger WHERE id=? AND kind='transfer_in'", Number(r[1]));
+    if (!row) return send(res, 404, { error: 'not_found' });
+    run('DELETE FROM ledger WHERE id=?', row.id);
+    sysMsg(`Dr. Mahmoud removed a transfer entry of ${fmtRmb(row.amount_rmb)} ¥ (entered by mistake).`, null, `اتمسح تحويل ${fmtRmb(row.amount_rmb)} ¥ من حساب ${agentName(row.agent_id)}.`, row.agent_id, `Mahmoud 医生删除了一笔 ${fmtRmb(row.amount_rmb)} ¥ 的转账记录（录入错误）。`);
     return send(res, 200, { ok: true });
   }
 

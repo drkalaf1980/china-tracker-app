@@ -129,7 +129,7 @@ const specFor = (it) => (LANG() === 'zh' && it.spec_request_zh) || it.spec_reque
 // ---------- routing ----------
 const tabsFor = () => ME.role === 'owner' ? ['chat', 'items', 'suppliers', 'ledger', 'report'] : ['tasks', 'chat', 'items', 'ledger'];
 function route() { const [p, id] = location.hash.slice(2).split('/'); return { page: p || tabsFor()[0], id }; }
-window.addEventListener('hashchange', render);
+window.addEventListener('hashchange', () => { window.scrollTo(0, 0); render(); });
 
 async function boot() {
   try { ME = await api('/api/me'); } catch { ME = null; }
@@ -270,7 +270,8 @@ async function renderChat() {
     ME.role === 'owner' ? h('button', { class: 'btn', onclick: () => newItemDialog(ag) }, '+ ' + T.newItem) : null,
     h('span', { class: 'grow' }), h('button', { class: 'btn primary', style: 'min-width:96px', onclick: sendText }, T.send)));
   const presence = h('div', { class: 'presence' });
-  shell(T.tabs.chat, ME.role === 'owner' ? agentNameOf(ag) + ' + ' + T.owner : 'Dr. Mahmoud', [agentChips(ag, () => render()), presence, list, h('div', { style: 'height:150px' })], composer);
+  const bal = h('div');
+  shell(T.tabs.chat, ME.role === 'owner' ? agentNameOf(ag) + ' + ' + T.owner : 'Dr. Mahmoud', [agentChips(ag, () => render()), presence, bal, list, h('div', { style: 'height:150px' })], composer);
   const showPresence = async () => {
     try {
       const P = await api('/api/presence');
@@ -309,7 +310,7 @@ async function renderChat() {
   }
   await poll();
   let busy = false; // skip a round while the last one is still loading, or while the app is in the background
-  POLL = setInterval(async () => { if (busy || document.hidden) return; busy = true; try { await poll(); if (++tick % 4 === 0) await showPresence(); } catch { /* offline */ } finally { busy = false; } }, 4000);
+  POLL = setInterval(async () => { if (busy || document.hidden) return; busy = true; try { await poll(); if (++tick % 4 === 0) { await showPresence(); await showBal(); } } catch { /* offline */ } finally { busy = false; } }, 4000);
 }
 
 function newItemDialog(ag) {
@@ -527,7 +528,9 @@ async function renderTasks() {
   const items = await api('/api/items');
   const todo = items.filter(i => (i.missing.length || i.status === 'requested') && !['arrived', 'rated'].includes(i.status));
   const notes = await api('/api/notifications');
+  const bal = await balanceStrip(null);
   shell(T.tabs.tasks, todo.length + ' items need action', [
+    bal,
     todo.length ? todo.map(i => h('a', { href: '#/items/' + i.id, class: 'card', style: 'text-decoration:none;color:inherit' },
       h('div', { class: 'row between' }, h('b', {}, '#' + i.id + ' ' + i.title), badge(i.status)),
       i.status === 'requested' ? h('div', {}, i.quotes.some(x => x.status === 'approved') ? T.tasksHintApproved : i.quote_requested_at ? T.tasksHintQuote + (i.spec_request ? '\n' + specFor(i) : '') : T.tasksHintNew) : null,
@@ -548,22 +551,53 @@ async function renderSuppliers() {
 }
 
 // ---------- ledger ----------
+// Balance with an agent, in RMB. Below zero: the agent paid from their own money and is owed that amount.
+function balanceView(B, name, compact) {
+  const neg = B.balance < -0.004, owner = ME.role === 'owner';
+  const title = (neg ? (owner ? T.balNegOwner : T.balNegAgent) : (owner ? T.balOkOwner : T.balOkAgent)).replace('{name}', name || T.agent);
+  const value = fmt(Math.abs(B.balance), 2) + ' ¥';
+  const sub = neg ? (owner ? T.balNegOwnerSub : T.balNegAgentSub).replace('{x}', value) : '';
+  if (compact) return h('a', { href: '#/ledger', class: 'balstrip ' + (neg ? 'neg' : 'pos') }, (neg ? '💸 ' : '💰 ') + title + ': ', h('b', { dir: 'ltr' }, value), h('span', { class: 'grow' }), '›');
+  return h('div', { class: 'balcard ' + (neg ? 'neg' : 'pos') }, h('div', {}, (neg ? '💸 ' : '💰 ') + title), h('b', { dir: 'ltr' }, value), sub ? h('div', { class: 'balsub' }, sub) : null);
+}
+async function balanceStrip(ag) {
+  try { const B = await api('/api/balance' + (ag ? '?agent=' + ag : '')); return balanceView(B, ME.role === 'owner' ? agentNameOf(B.agent_id) : null, true); } catch { return null; }
+}
+
 async function renderLedger() {
   const ag = ME.role === 'owner' ? curAgent() : null;
   const L = await api('/api/ledger' + (ag ? '?agent=' + ag : ''));
-  const amt = h('input', { id: 'l-amt', type: 'number', step: 'any' }), note = h('input', { id: 'l-note' });
+  const owner = ME.role === 'owner';
+  const amt = h('input', { id: 'l-amt', type: 'number', step: 'any', min: '0', inputmode: 'decimal' }), note = h('input', { id: 'l-note' });
+  let file = null; const fileLbl = h('span', { class: 'muted' });
+  const err = h('div', { class: 'err' });
+  const save = async () => {
+    if (!(Number(amt.value) > 0)) { err.textContent = T.amountNeeded; return; }
+    await api('/api/ledger', { method: 'POST', body: { kind: 'transfer_in', amount_rmb: amt.value, note: note.value, file, agent_id: L.agent_id } }); renderLedger();
+  };
+  const rowTitle = (r) => r.kind === 'transfer_in' ? '💰 ' + T.transferArrived : '#' + r.item_id + ' ' + (r.title || '') + ' · ' + (r.note === 'domestic' ? T.domestic : r.note === 'purchase' ? T.goods : r.note);
   shell(T.tabs.ledger, MULTI() ? '👤 ' + L.agent_name + ' · ' + T.commission + ' ' + fmt(L.commission_rate * 100, 1) + '%' : null, [
     agentChips(ag, () => renderLedger()),
+    balanceView(L, owner ? L.agent_name : null),
     h('div', { class: 'grid4', style: 'grid-template-columns:repeat(3,minmax(0,1fr))' },
-      h('div', { class: 'stat' }, h('span', {}, T.sent), h('b', {}, fmt(L.sent) + ' ¥')),
-      h('div', { class: 'stat' }, h('span', {}, T.spent + ' + ' + T.commission), h('b', {}, fmt(L.spent + L.commission) + ' ¥')),
-      h('div', { class: 'stat', style: 'background:#fff;color:#0E3B3D;border:1px solid #D8D3C8' }, h('span', { style: 'color:#3F5557' }, T.balance), h('b', {}, fmt(L.balance) + ' ¥'))),
+      h('div', { class: 'stat' }, h('span', {}, owner ? T.sent : T.sentAgent), h('b', {}, fmt(L.sent) + ' ¥')),
+      h('div', { class: 'stat' }, h('span', {}, T.spent), h('b', {}, fmt(L.spent) + ' ¥')),
+      h('div', { class: 'stat' }, h('span', {}, T.commission + ' ' + fmt(L.commission_rate * 100, 1) + '%'), h('b', {}, fmt(L.commission) + ' ¥'))),
     L.unproven.length ? h('div', { class: 'notice' }, T.unproven + ': ', L.unproven.map(u => h('a', { href: '#/items/' + u.id, style: 'margin-inline-end:8px' }, '#' + u.id))) : null,
-    ME.role === 'owner' ? h('div', { class: 'card' }, h('b', {}, T.addTransfer), h('div', { class: 'grid2' }, h('label', { for: 'l-amt' }, T.amount, amt), h('label', { for: 'l-note' }, T.note, note)),
-      h('button', { class: 'btn primary', onclick: async () => { if (!amt.value) return; await api('/api/ledger', { method: 'POST', body: { kind: 'transfer_in', amount_rmb: amt.value, note: note.value, agent_id: L.agent_id } }); renderLedger(); } }, T.save)) : null,
-    L.rows.map(r => h('div', { class: 'card', style: 'flex-direction:row;align-items:center' },
-      h('div', { class: 'grow' }, h('div', { style: 'font-weight:600' }, r.kind === 'transfer_in' ? T.sent : (r.item_id ? '#' + r.item_id + ' ' + (r.title || '') : r.note)), h('div', { class: 'muted' }, when(r.created_at) + (r.note ? ' · ' + r.note : ''))),
-      h('b', { dir: 'ltr', style: 'color:' + (r.kind === 'transfer_in' ? '#0E7C66' : '#1B2426') }, (r.kind === 'transfer_in' ? '+' : '-') + fmt(r.amount_rmb, 2) + ' ¥')))
+    owner ? h('div', { class: 'card' }, h('b', {}, '💰 ' + T.addTransfer), h('div', { class: 'muted' }, T.addTransferHint),
+      h('div', { class: 'grid2' }, h('label', { for: 'l-amt' }, T.amount, amt), h('label', { for: 'l-note' }, T.note, note)),
+      h('div', { class: 'row' }, h('button', { class: 'btn small', onclick: () => pickFile('image/*,application/pdf', async (fl) => { fileLbl.textContent = '…'; [file] = await uploadMany([fl], () => {}); fileLbl.textContent = file ? '✓ ' + fl.name : ''; }) }, '📎 ' + T.transferReceipt), fileLbl),
+      err, h('button', { class: 'btn primary', onclick: save }, T.save)) : null,
+    L.rows.length ? null : h('div', { class: 'muted' }, T.empty),
+    L.rows.map(r => h('div', { class: 'card ledrow' },
+      h('div', { class: 'row between' },
+        h('div', { class: 'grow' }, r.item_id ? h('a', { href: '#/items/' + r.item_id, style: 'font-weight:600' }, rowTitle(r)) : h('div', { style: 'font-weight:600' }, rowTitle(r)),
+          h('div', { class: 'muted' }, when(r.created_at) + (r.kind === 'transfer_in' && r.note ? ' · ' + r.note : '') + (r.kind === 'expense' && L.commission_rate ? ' · ' + T.inclCommission : ''))),
+        h('div', { style: 'text-align:end' }, h('b', { dir: 'ltr', style: 'color:' + (r.kind === 'transfer_in' ? '#0E7C66' : '#1B2426') }, (r.kind === 'transfer_in' ? '+' : '−') + fmt(r.with_commission, 2) + ' ¥'),
+          h('div', { class: 'muted', dir: 'ltr', style: 'color:' + (r.after < 0 ? '#B42318' : '') }, T.balAfter + ' ' + fmt(r.after, 2)))),
+      r.file || (owner && r.kind === 'transfer_in') ? h('div', { class: 'row' },
+        r.file ? h('a', { href: fileUrl(r.file), target: '_blank' }, '📎 ' + T.transferReceipt) : null, h('span', { class: 'grow' }),
+        owner && r.kind === 'transfer_in' ? h('button', { class: 'btn small', onclick: (e) => { const bt = e.currentTarget; if (bt.dataset.sure) return api('/api/ledger/' + r.id, { method: 'DELETE' }).then(renderLedger); bt.dataset.sure = '1'; bt.textContent = T.sureDelete; } }, T.del) : null) : null))
   ]);
 }
 
