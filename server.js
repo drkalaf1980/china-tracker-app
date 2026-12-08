@@ -51,7 +51,7 @@ if (/role TEXT UNIQUE/.test((q1sql("SELECT sql FROM sqlite_master WHERE name='us
     DROP TABLE users; ALTER TABLE users_v2 RENAME TO users; COMMIT;`);
 }
 // Columns added after the first release
-for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTEGER'], ['ledger', 'agent_id INTEGER'], ['quotes', 'agent_id INTEGER'], ['notifications', 'user_id INTEGER'], ['users', 'last_seen TEXT'], ['users', 'pin_weak INTEGER'], ['users', 'lang TEXT'], ['ledger', 'pay_kind TEXT'], ['items', 'pay_due TEXT'], ['messages', 'body_zh TEXT'], ['quotes', 'specs_zh TEXT'], ['items', 'spec_request_zh TEXT'], ['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT']]) {
+for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTEGER'], ['ledger', 'agent_id INTEGER'], ['quotes', 'agent_id INTEGER'], ['notifications', 'user_id INTEGER'], ['users', 'last_seen TEXT'], ['users', 'pin_weak INTEGER'], ['users', 'lang TEXT'], ['ledger', 'pay_kind TEXT'], ['ledger', 'status TEXT'], ['ledger', 'confirmed_at TEXT'], ['items', 'pay_due TEXT'], ['messages', 'body_zh TEXT'], ['quotes', 'specs_zh TEXT'], ['items', 'spec_request_zh TEXT'], ['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT']]) {
   try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${c}`); } catch { /* already there */ }
 }
 const now = () => new Date().toISOString();
@@ -360,9 +360,9 @@ const notifyOwner = (text, item_id = null) => notify(OWNER_ID(), text, item_id);
 // Below zero means the agent paid from their own money and Dr. Mahmoud owes them that amount.
 const r2 = (x) => Math.round(x * 100) / 100;
 function balanceOf(agentId) {
-  const t = q1("SELECT COALESCE(SUM(CASE WHEN kind='transfer_in' THEN amount_rmb END),0) sent, COALESCE(SUM(CASE WHEN kind='expense' THEN amount_rmb END),0) spent FROM ledger WHERE agent_id=?", agentId);
+  const t = q1("SELECT COALESCE(SUM(CASE WHEN kind='transfer_in' AND COALESCE(status,'confirmed')='confirmed' THEN amount_rmb END),0) sent, COALESCE(SUM(CASE WHEN kind='transfer_in' AND status='pending' THEN amount_rmb END),0) pending, COALESCE(SUM(CASE WHEN kind='expense' THEN amount_rmb END),0) spent FROM ledger WHERE agent_id=?", agentId);
   const commission = t.spent * commissionFor(agentId);
-  return { sent: r2(t.sent), spent: r2(t.spent), commission: r2(commission), balance: r2(t.sent - t.spent - commission) };
+  return { sent: r2(t.sent), pending: r2(t.pending), spent: r2(t.spent), commission: r2(commission), balance: r2(t.sent - t.spent - commission) };
 }
 // Tell both sides when the agent starts paying from their own money
 let QUIET_MONEY = false;
@@ -934,14 +934,17 @@ async function api(req, res, url, user) {
     }).filter(Boolean));
   }
 
-  if (p === '/api/balance' && m === 'GET') return send(res, 200, { agent_id: convo(url.searchParams.get('agent')), ...balanceOf(convo(url.searchParams.get('agent'))) });
+  if (p === '/api/balance' && m === 'GET') {
+    const ag = convo(url.searchParams.get('agent'));
+    return send(res, 200, { agent_id: ag, ...balanceOf(ag), to_confirm: q("SELECT id,amount_rmb,note,file,status,created_at FROM ledger WHERE kind='transfer_in' AND agent_id=? AND status IN ('pending','rejected') ORDER BY id", ag) });
+  }
   if (p === '/api/ledger' && m === 'GET') {
     // Each agent has their own account; each line also shows the balance right after it
     const ag = convo(url.searchParams.get('agent'));
     const c = commissionFor(ag);
     const rows = q('SELECT l.*, i.title FROM ledger l LEFT JOIN items i ON i.id=l.item_id WHERE l.agent_id=? ORDER BY l.created_at, l.id', ag);
     let run_ = 0;
-    for (const x of rows) { run_ += x.kind === 'transfer_in' ? x.amount_rmb : -x.amount_rmb * (1 + c); x.after = r2(run_); x.with_commission = x.kind === 'expense' ? r2(x.amount_rmb * (1 + c)) : x.amount_rmb; }
+    for (const x of rows) { run_ += x.kind === 'transfer_in' ? (x.status && x.status !== 'confirmed' ? 0 : x.amount_rmb) : -x.amount_rmb * (1 + c); x.after = r2(run_); x.with_commission = x.kind === 'expense' ? r2(x.amount_rmb * (1 + c)) : x.amount_rmb; }
     rows.reverse();
     const unproven = q("SELECT i.id, i.title FROM items i WHERE i.agent_id=? AND i.status!='requested' AND NOT EXISTS (SELECT 1 FROM proofs p WHERE p.item_id=i.id AND p.type='payment')", ag);
     const dues = q("SELECT DISTINCT i.* FROM items i JOIN ledger l ON l.item_id=i.id AND l.pay_kind IS NOT NULL WHERE i.agent_id=?", ag)
@@ -960,11 +963,29 @@ async function api(req, res, url, user) {
     const note = String(b.note || '').slice(0, 300);
     run('INSERT INTO ledger(kind,item_id,amount_rmb,note,file,by_role,agent_id,created_at) VALUES(?,?,?,?,?,?,?,?)', kind, b.item_id || null, amount, note, b.file || null, role, ag, now());
     if (kind === 'transfer_in') {
-      const bal = balanceOf(ag).balance;
-      const after = bal < 0 ? { en: `still owed to you: ${fmtRmb(-bal)} ¥`, ar: `لسه ليه عندك ${fmtRmb(-bal)} ¥`, zh: `仍欠你 ${fmtRmb(-bal)} ¥` } : { en: `balance now ${fmtRmb(bal)} ¥`, ar: `الرصيد عنده دلوقتي ${fmtRmb(bal)} ¥`, zh: `当前余额 ${fmtRmb(bal)} ¥` };
-      sysMsg(`💰 Dr. Mahmoud added a transfer that reached you: +${fmtRmb(amount)} ¥ (${after.en}).${note ? ' Note: ' + note : ''}`, null, `💰 سجّلت تحويل وصل لـ ${agentName(ag)}: +${fmtRmb(amount)} ¥ (${after.ar}).`, ag, `💰 Mahmoud 医生记录了一笔到账转账：+${fmtRmb(amount)} ¥（${after.zh}）。${note ? '备注：' + note : ''}`);
-      notify(ag, `💰 +${fmtRmb(amount)} ¥ (${after.en})`);
+      const lid = Number(q1('SELECT MAX(id) id FROM ledger').id);
+      run("UPDATE ledger SET status='pending' WHERE id=?", lid);
+      sysMsg(`💰 Dr. Mahmoud says he sent you ${fmtRmb(amount)} ¥.${note ? ' Note: ' + note : ''} Please open "Account" and press "Received" once it reaches you.`, null, `💰 سجّلت تحويل ${fmtRmb(amount)} ¥ لـ ${agentName(ag)}. مستني يأكد إنه استلمه.`, ag, `💰 Mahmoud 医生说给你转了 ${fmtRmb(amount)} ¥。${note ? '备注：' + note + '。' : ''}到账后请打开“账户”并点击“已收到”。`);
+      notify(ag, `💰 ${fmtRmb(amount)} ¥: please confirm when received`);
     } else balanceChanged(ag, before);
+    return send(res, 200, { ok: true });
+  }
+  // The agent confirms that a transfer reached them (only then it counts), or says it did not arrive
+  if ((r = /^\/api\/ledger\/(\d+)\/(confirm|not-received)$/.exec(p)) && m === 'POST' && role === 'agent') {
+    const row = q1("SELECT * FROM ledger WHERE id=? AND kind='transfer_in' AND agent_id=?", Number(r[1]), user.id);
+    if (!row) return send(res, 404, { error: 'not_found' });
+    if (row.status !== 'pending' && row.status !== 'rejected') return send(res, 409, { error: 'already_confirmed' });
+    if (r[2] === 'confirm') {
+      run("UPDATE ledger SET status='confirmed', confirmed_at=? WHERE id=?", now(), row.id);
+      const bal = balanceOf(user.id).balance;
+      const after = bal < 0 ? `لسه ليه عندك ${fmtRmb(-bal)} ¥` : `الرصيد عنده دلوقتي ${fmtRmb(bal)} ¥`;
+      sysMsg(`✓ You confirmed receiving ${fmtRmb(row.amount_rmb)} ¥. Balance now ${fmtRmb(bal)} ¥.`, null, `✓ ${user.name} أكّد إنه استلم ${fmtRmb(row.amount_rmb)} ¥ (${after}).`, user.id, `✓ 你已确认收到 ${fmtRmb(row.amount_rmb)} ¥。当前余额 ${fmtRmb(bal)} ¥。`);
+      notifyOwner(`✓ ${user.name} أكّد استلام ${fmtRmb(row.amount_rmb)} ¥ (${after}).`);
+    } else {
+      run("UPDATE ledger SET status='rejected' WHERE id=?", row.id);
+      sysMsg(`You said the transfer of ${fmtRmb(row.amount_rmb)} ¥ has not arrived yet.`, null, `⚠️ ${user.name} بيقول إن تحويل ${fmtRmb(row.amount_rmb)} ¥ لسه ماوصلش.`, user.id, `你表示 ${fmtRmb(row.amount_rmb)} ¥ 的转账还没到账。`);
+      notifyOwner(`⚠️ ${user.name}: تحويل ${fmtRmb(row.amount_rmb)} ¥ لسه ماوصلش.`);
+    }
     return send(res, 200, { ok: true });
   }
   // Dr. Mahmoud can delete a transfer he entered by mistake

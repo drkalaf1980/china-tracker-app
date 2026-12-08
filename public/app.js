@@ -568,7 +568,7 @@ async function renderTasks() {
   const items = await api('/api/items');
   const todo = items.filter(i => (i.missing.length || i.status === 'requested') && !['arrived', 'rated'].includes(i.status));
   const notes = await api('/api/notifications');
-  const bal = await balanceStrip(null);
+  const bal = await balanceStrip(null, () => renderTasks());
   shell(T.tabs.tasks, todo.length + ' items need action', [
     bal,
     todo.length ? todo.map(i => h('a', { href: '#/items/' + i.id, class: 'card', style: 'text-decoration:none;color:inherit' },
@@ -600,8 +600,21 @@ function balanceView(B, name, compact) {
   if (compact) return h('a', { href: '#/ledger', class: 'balstrip ' + (neg ? 'neg' : 'pos') }, (neg ? '💸 ' : '💰 ') + title + ': ', h('b', { dir: 'ltr' }, value), h('span', { class: 'grow' }), '›');
   return h('div', { class: 'balcard ' + (neg ? 'neg' : 'pos') }, h('div', {}, (neg ? '💸 ' : '💰 ') + title), h('b', { dir: 'ltr' }, value), sub ? h('div', { class: 'balsub' }, sub) : null);
 }
-async function balanceStrip(ag) {
-  try { const B = await api('/api/balance' + (ag ? '?agent=' + ag : '')); return balanceView(B, ME.role === 'owner' ? agentNameOf(B.agent_id) : null, true); } catch { return null; }
+// Transfers waiting for the agent to confirm they arrived. The agent gets the buttons; Dr. Mahmoud sees the status.
+function confirmBoxes(list, reload) {
+  return (list || []).map(t => ME.role === 'agent'
+    ? h('div', { class: 'notice confirmbox' }, h('div', { style: 'font-weight:700' }, '💰 ' + T.confirmAsk.replace('{x}', fmt(t.amount_rmb, 2) + ' ¥')),
+        t.note ? h('div', { class: 'muted' }, t.note) : null, t.file ? h('a', { href: fileUrl(t.file), target: '_blank' }, '📎 ' + T.transferReceipt) : null,
+        t.status === 'rejected' ? h('div', { class: 'muted' }, T.markedNotYet) : null,
+        h('div', { class: 'row' }, h('button', { class: 'btn primary grow', onclick: async () => { await api('/api/ledger/' + t.id + '/confirm', { method: 'POST' }); reload(); } }, '✓ ' + T.confirmYes),
+          t.status === 'rejected' ? null : h('button', { class: 'btn', onclick: async () => { await api('/api/ledger/' + t.id + '/not-received', { method: 'POST' }); reload(); } }, T.confirmNo)))
+    : h('div', { class: t.status === 'rejected' ? 'alert' : 'notice' }, (t.status === 'rejected' ? '⚠️ ' + T.ownerRejected : '⏳ ' + T.ownerPending).replace('{x}', fmt(t.amount_rmb, 2) + ' ¥')));
+}
+async function balanceStrip(ag, reload) {
+  try {
+    const B = await api('/api/balance' + (ag ? '?agent=' + ag : ''));
+    return h('div', { style: 'display:flex;flex-direction:column;gap:8px' }, ...confirmBoxes(B.to_confirm, reload || render), balanceView(B, ME.role === 'owner' ? agentNameOf(B.agent_id) : null, true));
+  } catch { return null; }
 }
 
 async function renderLedger() {
@@ -619,6 +632,7 @@ async function renderLedger() {
   shell(T.tabs.ledger, MULTI() ? '👤 ' + L.agent_name + ' · ' + T.commission + ' ' + fmt(L.commission_rate * 100, 1) + '%' : null, [
     agentChips(ag, () => renderLedger()),
     balanceView(L, owner ? L.agent_name : null),
+    ...confirmBoxes(L.rows.filter(r => r.kind === 'transfer_in' && (r.status === 'pending' || r.status === 'rejected')).reverse(), renderLedger),
     h('div', { class: 'grid4', style: 'grid-template-columns:repeat(3,minmax(0,1fr))' },
       h('div', { class: 'stat' }, h('span', {}, owner ? T.sent : T.sentAgent), h('b', {}, fmt(L.sent) + ' ¥')),
       h('div', { class: 'stat' }, h('span', {}, T.spent), h('b', {}, fmt(L.spent) + ' ¥')),
@@ -636,8 +650,8 @@ async function renderLedger() {
     L.rows.map(r => h('div', { class: 'card ledrow' },
       h('div', { class: 'row between' },
         h('div', { class: 'grow' }, r.item_id ? h('a', { href: '#/items/' + r.item_id, style: 'font-weight:600' }, rowTitle(r)) : h('div', { style: 'font-weight:600' }, rowTitle(r)),
-          h('div', { class: 'muted' }, when(r.created_at) + (r.kind === 'transfer_in' && r.note ? ' · ' + r.note : '') + (r.kind === 'expense' && L.commission_rate ? ' · ' + T.inclCommission : ''))),
-        h('div', { style: 'text-align:end' }, h('b', { dir: 'ltr', style: 'color:' + (r.kind === 'transfer_in' ? '#0E7C66' : '#1B2426') }, (r.kind === 'transfer_in' ? '+' : '−') + fmt(r.with_commission, 2) + ' ¥'),
+          h('div', { class: 'muted' }, (r.status === 'pending' ? '⏳ ' + T.waitConfirm + ' · ' : r.status === 'rejected' ? '⚠️ ' + T.notArrived + ' · ' : r.status === 'confirmed' ? '✓ ' + T.confirmedTag + ' · ' : '') + when(r.created_at) + (r.kind === 'transfer_in' && r.note ? ' · ' + r.note : '') + (r.kind === 'expense' && L.commission_rate ? ' · ' + T.inclCommission : ''))),
+        h('div', { style: 'text-align:end' }, h('b', { dir: 'ltr', style: 'color:' + (r.kind === 'transfer_in' ? '#0E7C66' : '#1B2426') }, (r.kind === 'transfer_in' ? '+' : '−') + fmt(r.with_commission, 2) + ' ¥' + (r.status === 'pending' || r.status === 'rejected' ? ' ⏳' : '')),
           h('div', { class: 'muted', dir: 'ltr', style: 'color:' + (r.after < 0 ? '#B42318' : '') }, T.balAfter + ' ' + fmt(r.after, 2)))),
       r.file || (owner && r.kind === 'transfer_in') ? h('div', { class: 'row' },
         r.file ? h('a', { href: fileUrl(r.file), target: '_blank' }, '📎 ' + T.transferReceipt) : null, h('span', { class: 'grow' }),

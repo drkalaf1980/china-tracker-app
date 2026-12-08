@@ -70,3 +70,4 @@ a{color:var(--accent)}
 .ledrow{gap:6px}
 .paybox{border-radius:10px;padding:8px;text-align:center;background:#EEF2F1}.paybox span{display:block;font-size:12px;color:#3F5557}.paybox b{font-size:18px}.paybox.ok{background:#E3F2EC}.paybox.left{background:#FDEBD8}
 .payform{display:flex;flex-direction:column;gap:8px;border-top:1px dashed #D8D3C8;padding-top:10px}
+.confirmbox{display:flex;flex-direction:column;gap:8px;border:2px solid #E0A040}
