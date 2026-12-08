@@ -51,7 +51,7 @@ if (/role TEXT UNIQUE/.test((q1sql("SELECT sql FROM sqlite_master WHERE name='us
     DROP TABLE users; ALTER TABLE users_v2 RENAME TO users; COMMIT;`);
 }
 // Columns added after the first release
-for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTEGER'], ['ledger', 'agent_id INTEGER'], ['quotes', 'agent_id INTEGER'], ['notifications', 'user_id INTEGER'], ['users', 'last_seen TEXT'], ['users', 'pin_weak INTEGER'], ['users', 'lang TEXT'], ['messages', 'body_zh TEXT'], ['quotes', 'specs_zh TEXT'], ['items', 'spec_request_zh TEXT'], ['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT']]) {
+for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTEGER'], ['ledger', 'agent_id INTEGER'], ['quotes', 'agent_id INTEGER'], ['notifications', 'user_id INTEGER'], ['users', 'last_seen TEXT'], ['users', 'pin_weak INTEGER'], ['users', 'lang TEXT'], ['ledger', 'pay_kind TEXT'], ['items', 'pay_due TEXT'], ['messages', 'body_zh TEXT'], ['quotes', 'specs_zh TEXT'], ['items', 'spec_request_zh TEXT'], ['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT']]) {
   try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${c}`); } catch { /* already there */ }
 }
 const now = () => new Date().toISOString();
@@ -314,6 +314,20 @@ function costs(item) {
   return { commission_rate: c, egp_per_rmb: rate, goods_rmb: goods, domestic_rmb: dom, commission_rmb: commission, total_rmb: totalRmb, total_egp: totalEgp, unit_cost_egp: unitEgp, margin };
 }
 
+// Payments to the supplier for one item: deposit / down payment / final / full. What is left and when it is due.
+const PAY_KINDS = ['deposit', 'final', 'full'];
+function itemGoodsTotal(item) {
+  let price = item.unit_price_rmb;
+  if (price == null) { const qa = q1("SELECT unit_price_rmb FROM quotes WHERE item_id=? AND status='approved'", item.id); price = qa ? qa.unit_price_rmb : null; }
+  return price != null ? r2(price * (item.qty || 1)) : null;
+}
+function paymentsOf(item) {
+  const list = q("SELECT id,pay_kind kind,amount_rmb,note,file,by_role,created_at FROM ledger WHERE item_id=? AND kind='expense' AND pay_kind IS NOT NULL ORDER BY id", item.id);
+  const total = itemGoodsTotal(item);
+  const paid = r2(list.reduce((a, x) => a + x.amount_rmb, 0));
+  const remaining = total != null ? r2(Math.max(0, total - paid)) : null;
+  return { list, total, paid, remaining, due: remaining > 0 && list.length ? item.pay_due : null };
+}
 function itemView(item, user) {
   const proofs = proofsOf(item.id);
   const owner = !user || user.role === 'owner';
@@ -324,6 +338,7 @@ function itemView(item, user) {
   return { ...item, proofs, supplier, missing: missing(item, proofs, quotes), costs: costs(item), ai_checks: checks, quotes,
     agent_name: item.agent_id ? agentName(item.agent_id) : null,
     invited: owner ? invitedOf(item.id).map(id => ({ id, name: agentName(id) })) : undefined,
+    payments: paymentsOf(item),
     can_act: !user || canAct(user, item) };
 }
 
@@ -367,7 +382,8 @@ function syncItemMoney(itemId) {
   if (!it || !it.agent_id) return;
   const before = balanceOf(it.agent_id).balance;
   const ordered = it.status !== 'requested';
-  const want = { purchase: ordered && it.unit_price_rmb != null ? r2(it.unit_price_rmb * (it.qty || 1)) : 0, domestic: ordered && it.domestic_ship_rmb ? r2(it.domestic_ship_rmb) : 0 };
+  const hasPays = !!q1("SELECT 1 x FROM ledger WHERE item_id=? AND kind='expense' AND pay_kind IS NOT NULL", itemId);
+  const want = { purchase: !hasPays && ordered && it.unit_price_rmb != null ? r2(it.unit_price_rmb * (it.qty || 1)) : 0, domestic: ordered && it.domestic_ship_rmb ? r2(it.domestic_ship_rmb) : 0 };
   let changed = false;
   for (const [note, amount] of Object.entries(want)) {
     const rows = q("SELECT * FROM ledger WHERE kind='expense' AND item_id=? AND note=? ORDER BY id", itemId, note);
@@ -392,6 +408,14 @@ function runReminders() {
     const r = remindAgent(ag);
     if (r.agentLines.length) agentsReminded++;
     if (r.ownerLines.length) allOwner.push((activeAgents().length > 1 ? `【${ag.name}】\n` : '') + r.ownerLines.join('\n'));
+  }
+  // Supplier balances that are due soon or overdue
+  const today = localDateHour().date, soon = new Date(Date.parse(today) + 3 * 86400000).toISOString().slice(0, 10);
+  for (const i of q("SELECT DISTINCT i.* FROM items i JOIN ledger l ON l.item_id=i.id AND l.pay_kind IS NOT NULL WHERE i.pay_due IS NOT NULL AND i.pay_due<=?", soon)) {
+    const P = paymentsOf(i); if (!(P.remaining > 0)) continue;
+    const late = i.pay_due < today;
+    allOwner.push(`${late ? '⚠️ متأخر' : '⏰'} #${i.id} ${i.title}: متبقي ${fmtRmb(P.remaining)} ¥ للمورد، ميعاده ${i.pay_due}`);
+    notify(i.agent_id, `${late ? '⚠️ Overdue' : '⏰ Due soon'} #${i.id} ${i.title}: ${fmtRmb(P.remaining)} ¥ due ${i.pay_due}`, i.id);
   }
   if (allOwner.length) notifyOwner('ملخص اليوم:\n' + allOwner.join('\n'));
   setSetting('last_reminder', now());
@@ -782,6 +806,42 @@ async function api(req, res, url, user) {
     return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id), user));
   }
 
+  if ((r = /^\/api\/items\/(\d+)\/payments$/.exec(p)) && m === 'POST') {
+    const id = Number(r[1]);
+    const item = q1('SELECT * FROM items WHERE id=?', id);
+    if (!item || !canSee(user, item)) return send(res, 404, { error: 'not_found' });
+    if (!canAct(user, item) || !item.agent_id) return send(res, 403, { error: 'not_your_order' });
+    const b = await json(req);
+    const kind = b.kind === 'down' ? 'deposit' : PAY_KINDS.includes(b.kind) ? b.kind : null; // deposit = down payment (عربون / مقدم)
+    const amount = r2(Number(b.amount_rmb));
+    if (!kind || !(amount > 0) || amount > 10000000) return send(res, 400, { error: 'bad_payment' });
+    const due = /^\d{4}-\d{2}-\d{2}$/.test(b.due_date || '') ? b.due_date : null;
+    const before = balanceOf(item.agent_id).balance;
+    run('INSERT INTO ledger(kind,item_id,amount_rmb,note,file,by_role,agent_id,pay_kind,created_at) VALUES(?,?,?,?,?,?,?,?,?)', 'expense', id, amount, String(b.note || '').slice(0, 300), b.file || null, role, item.agent_id, kind, now());
+    if (due || kind === 'full' || kind === 'final') run('UPDATE items SET pay_due=? WHERE id=?', due, id);
+    syncItemMoney(id);
+    const P = paymentsOf(q1('SELECT * FROM items WHERE id=?', id));
+    const KIND = { deposit: ['deposit / down payment', 'عربون / مقدم', '定金/首付款'], final: ['remaining balance', 'سداد المتبقي', '尾款'], full: ['full payment', 'دفع كامل', '全款'] }[kind];
+    const left = P.remaining > 0 ? { en: ` Remaining ${fmtRmb(P.remaining)} ¥${P.due ? ' due ' + P.due : ''}.`, ar: ` المتبقي ${fmtRmb(P.remaining)} ¥${P.due ? ' ميعاده ' + P.due : ''}.`, zh: ` 剩余 ${fmtRmb(P.remaining)} ¥${P.due ? '，到期 ' + P.due : ''}。` } : { en: ' Fully paid.', ar: ' اتدفع بالكامل ✓', zh: ' 已全部付清。' };
+    sysMsg(`#${id} ${item.title}: ${KIND[0]} ${fmtRmb(amount)} ¥ paid.${left.en}`, id, `#${id} ${item.title}: ${KIND[1]} ${fmtRmb(amount)} ¥.${left.ar}`, item.agent_id, `#${id} ${item.title}：已付${KIND[2]} ${fmtRmb(amount)} ¥。${left.zh}`);
+    if (role === 'agent') notifyOwner(`#${id} ${item.title}: ${KIND[1]} ${fmtRmb(amount)} ¥.${left.ar}`, id);
+    balanceChanged(item.agent_id, before);
+    return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id), user));
+  }
+  if ((r = /^\/api\/items\/(\d+)\/payments\/(\d+)$/.exec(p)) && m === 'DELETE' && role === 'owner') {
+    const row = q1("SELECT * FROM ledger WHERE id=? AND item_id=? AND pay_kind IS NOT NULL", Number(r[2]), Number(r[1]));
+    if (!row) return send(res, 404, { error: 'not_found' });
+    run('DELETE FROM ledger WHERE id=?', row.id);
+    syncItemMoney(row.item_id);
+    return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', row.item_id), user));
+  }
+  if ((r = /^\/api\/items\/(\d+)\/pay-due$/.exec(p)) && m === 'POST') {
+    const item = q1('SELECT * FROM items WHERE id=?', Number(r[1]));
+    if (!item || !canAct(user, item)) return send(res, 403, { error: 'not_your_order' });
+    const { due_date } = await json(req);
+    run('UPDATE items SET pay_due=? WHERE id=?', /^\d{4}-\d{2}-\d{2}$/.test(due_date || '') ? due_date : null, item.id);
+    return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', item.id), user));
+  }
   if ((r = /^\/api\/items\/(\d+)\/quote-request$/.exec(p)) && m === 'POST' && role === 'owner') {
     const id = Number(r[1]);
     const item = q1('SELECT * FROM items WHERE id=?', id);
@@ -884,7 +944,10 @@ async function api(req, res, url, user) {
     for (const x of rows) { run_ += x.kind === 'transfer_in' ? x.amount_rmb : -x.amount_rmb * (1 + c); x.after = r2(run_); x.with_commission = x.kind === 'expense' ? r2(x.amount_rmb * (1 + c)) : x.amount_rmb; }
     rows.reverse();
     const unproven = q("SELECT i.id, i.title FROM items i WHERE i.agent_id=? AND i.status!='requested' AND NOT EXISTS (SELECT 1 FROM proofs p WHERE p.item_id=i.id AND p.type='payment')", ag);
-    return send(res, 200, { agent_id: ag, agent_name: agentName(ag), commission_rate: c, rows, ...balanceOf(ag), unproven });
+    const dues = q("SELECT DISTINCT i.* FROM items i JOIN ledger l ON l.item_id=i.id AND l.pay_kind IS NOT NULL WHERE i.agent_id=?", ag)
+      .map(i => ({ id: i.id, title: i.title, ...paymentsOf(i) })).filter(x => x.remaining > 0).map(({ list, ...x }) => x)
+      .sort((a, b) => (a.due || '9999').localeCompare(b.due || '9999'));
+    return send(res, 200, { agent_id: ag, agent_name: agentName(ag), commission_rate: c, rows, ...balanceOf(ag), unproven, dues });
   }
   if (p === '/api/ledger' && m === 'POST') {
     const b = await json(req);

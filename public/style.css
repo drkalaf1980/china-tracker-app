@@ -68,3 +68,5 @@ a{color:var(--accent)}
 .balcard{border-radius:14px;padding:14px 16px;color:#fff;background:#0E7C66}.balcard.neg{background:#B42318}.balcard b{display:block;font-size:30px;margin-top:2px}.balcard .balsub{font-size:14px;opacity:.95;margin-top:2px}
 .balstrip{display:flex;align-items:center;gap:4px;border-radius:10px;padding:8px 12px;text-decoration:none;font-size:14px;background:#E3F2EC;color:#0E5E4B}.balstrip.neg{background:#FDE7E5;color:#912018}
 .ledrow{gap:6px}
+.paybox{border-radius:10px;padding:8px;text-align:center;background:#EEF2F1}.paybox span{display:block;font-size:12px;color:#3F5557}.paybox b{font-size:18px}.paybox.ok{background:#E3F2EC}.paybox.left{background:#FDEBD8}
+.payform{display:flex;flex-direction:column;gap:8px;border-top:1px dashed #D8D3C8;padding-top:10px}

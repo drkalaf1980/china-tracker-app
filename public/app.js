@@ -363,6 +363,45 @@ function quoteHint(i) {
   return ME.role === 'owner' ? '‹ ' + T.askQuote : '● ' + T.hintAddOffer;
 }
 
+// Payments to the supplier for this item: deposit / down payment, then the rest (with a due date), or full at once
+function paymentsCard(it, refresh) {
+  const P = it.payments || {}; if (P.total == null && !(P.list || []).length) return null;
+  const owner = ME.role === 'owner', settled = P.list.length && P.remaining === 0;
+  const today = new Date().toISOString().slice(0, 10), late = P.due && P.due < today;
+  let kind = P.list.length ? 'final' : 'deposit';
+  const amt = h('input', { id: 'pay-amt', type: 'number', step: 'any', min: '0', inputmode: 'decimal' });
+  const due = h('input', { id: 'pay-due', type: 'date', value: P.due || '' });
+  const dueLbl = h('label', { for: 'pay-due' }, T.payDue, due);
+  const err = h('div', { class: 'err' }); let file = null; const fileLbl = h('span', { class: 'muted' });
+  const setKind = (k) => { kind = k; chips.querySelectorAll('.chip').forEach(c => c.classList.toggle('on', c.dataset.k === k)); dueLbl.style.display = k === 'deposit' ? '' : 'none';
+    if (k === 'full' && P.total != null) amt.value = P.total; else if (k === 'final' && P.remaining) amt.value = P.remaining; else if (k === 'deposit') amt.value = ''; };
+  const chips = h('div', { class: 'row', style: 'flex-wrap:wrap' }, ['deposit', 'final', 'full'].map(k => h('button', { class: 'chip', 'data-k': k, onclick: () => setKind(k) }, T.payKind[k])));
+  const save = async () => {
+    if (!(Number(amt.value) > 0)) { err.textContent = T.amountNeeded; return; }
+    try { await api(`/api/items/${it.id}/payments`, { method: 'POST', body: { kind, amount_rmb: amt.value, due_date: kind === 'deposit' ? due.value : null, file } }); refresh(); } catch (e) { err.textContent = e.message; }
+  };
+  const box = (label, val, cls) => h('div', { class: 'paybox ' + (cls || '') }, h('span', {}, label), h('b', { dir: 'ltr' }, val));
+  const form = it.can_act && !settled ? h('div', { class: 'payform' }, h('b', {}, '+ ' + T.addPayment), chips,
+    h('div', { class: 'grid2' }, h('label', { for: 'pay-amt' }, T.amount, amt), dueLbl),
+    h('div', { class: 'row' }, h('button', { class: 'btn small', onclick: () => pickFile('image/*,application/pdf', async (fl) => { fileLbl.textContent = '…'; [file] = await uploadMany([fl], () => {}); fileLbl.textContent = file ? '✓ ' + fl.name : ''; }) }, '📎 ' + T.transferReceipt), fileLbl),
+    err, h('button', { class: 'btn primary', onclick: save }, T.save)) : null;
+  const card = h('div', { class: 'card' }, h('b', {}, '💳 ' + T.payTitle),
+    settled ? h('div', { class: 'good', style: 'font-size:18px;font-weight:700' }, '✓ ' + T.paidFull + ' · ' + fmt(P.paid, 2) + ' ¥')
+      : h('div', { class: 'grid4', style: 'grid-template-columns:repeat(3,minmax(0,1fr))' },
+        box(T.payTotal, P.total == null ? '—' : fmt(P.total, 2) + ' ¥'),
+        box(T.payPaid, fmt(P.paid, 2) + ' ¥', 'ok'),
+        box(T.payLeft, P.remaining == null ? '—' : fmt(P.remaining, 2) + ' ¥', P.list.length ? 'left' : '')),
+    !settled && P.list.length ? h('div', { class: late ? 'alert' : 'notice' }, (late ? '⚠️ ' + T.payLate : '📅 ' + T.payDue) + ': ' + (P.due || T.noDue),
+      it.can_act ? h('div', { class: 'row' }, (() => { const d = h('input', { type: 'date', value: P.due || '', style: 'max-width:180px' }); return [d, h('button', { class: 'btn small', onclick: async () => { await api(`/api/items/${it.id}/pay-due`, { method: 'POST', body: { due_date: d.value } }); refresh(); } }, T.save)]; })()) : null) : null,
+    P.list.map(x => h('div', { class: 'row between', style: 'border-top:1px solid #EEE;padding-top:6px' },
+      h('div', {}, h('b', {}, T.payKind[x.kind] || x.kind), h('div', { class: 'muted' }, when(x.created_at))),
+      h('div', { class: 'row' }, x.file ? h('a', { href: fileUrl(x.file), target: '_blank' }, '📎') : null, h('b', { dir: 'ltr' }, fmt(x.amount_rmb, 2) + ' ¥'),
+        owner ? h('button', { class: 'btn small', onclick: (e) => { const bt = e.currentTarget; if (bt.dataset.sure) return api(`/api/items/${it.id}/payments/${x.id}`, { method: 'DELETE' }).then(refresh); bt.dataset.sure = '1'; bt.textContent = T.sureDelete; } }, T.del) : null))),
+    form);
+  setTimeout(() => setKind(kind), 0);
+  return card;
+}
+
 async function renderItem(id) {
   const it = await api('/api/items/' + id);
   const refresh = () => renderItem(id);
@@ -475,6 +514,7 @@ async function renderItem(id) {
     h('a', { href: '#/items' }, '‹ ' + T.back),
     missingCard,
     quotesCard,
+    paymentsCard(it, refresh),
     h('div', { class: 'card steps' }, h('b', {}, T.steps), FLOW.map((s, i) => h('div', { class: 's' }, h('span', { class: 'dot ' + (i < at ? 'done' : i === at ? 'now' : '') }), h('span', { class: 'grow' }, T.status[s]), h('span', { class: 'muted' }, when(it[{ bought: 'bought_at', domestic: 'domestic_at', warehouse: 'warehouse_at', photos: 'photos_at', qc_ok: 'qc_at', shipped: 'shipped_at', arrived: 'arrived_at', rated: 'rated_at' }[s] || 'created_at'])))),
       canAdvance && nextS !== 'rated' ? h('button', { class: 'btn primary', onclick: advance }, T.next[nextS]) : null, err),
     !act ? null : h('div', { class: 'card' }, h('b', {}, T.supplier), supForm, h('label', { for: 'f-pm' }, T.paymentMethod, pm),
@@ -575,7 +615,7 @@ async function renderLedger() {
     if (!(Number(amt.value) > 0)) { err.textContent = T.amountNeeded; return; }
     await api('/api/ledger', { method: 'POST', body: { kind: 'transfer_in', amount_rmb: amt.value, note: note.value, file, agent_id: L.agent_id } }); renderLedger();
   };
-  const rowTitle = (r) => r.kind === 'transfer_in' ? '💰 ' + T.transferArrived : '#' + r.item_id + ' ' + (r.title || '') + ' · ' + (r.note === 'domestic' ? T.domestic : r.note === 'purchase' ? T.goods : r.note);
+  const rowTitle = (r) => r.kind === 'transfer_in' ? '💰 ' + T.transferArrived : '#' + r.item_id + ' ' + (r.title || '') + ' · ' + (r.pay_kind ? T.payKind[r.pay_kind] : r.note === 'domestic' ? T.domestic : r.note === 'purchase' ? T.goods : r.note);
   shell(T.tabs.ledger, MULTI() ? '👤 ' + L.agent_name + ' · ' + T.commission + ' ' + fmt(L.commission_rate * 100, 1) + '%' : null, [
     agentChips(ag, () => renderLedger()),
     balanceView(L, owner ? L.agent_name : null),
@@ -583,6 +623,10 @@ async function renderLedger() {
       h('div', { class: 'stat' }, h('span', {}, owner ? T.sent : T.sentAgent), h('b', {}, fmt(L.sent) + ' ¥')),
       h('div', { class: 'stat' }, h('span', {}, T.spent), h('b', {}, fmt(L.spent) + ' ¥')),
       h('div', { class: 'stat' }, h('span', {}, T.commission + ' ' + fmt(L.commission_rate * 100, 1) + '%'), h('b', {}, fmt(L.commission) + ' ¥'))),
+    (L.dues || []).length ? h('div', { class: 'card' }, h('b', {}, '📅 ' + T.duesTitle), L.dues.map(d => { const late = d.due && d.due < new Date().toISOString().slice(0, 10);
+      return h('a', { href: '#/items/' + d.id, class: 'row between', style: 'text-decoration:none;color:inherit;border-top:1px solid #EEE;padding-top:6px' },
+        h('div', {}, h('b', {}, '#' + d.id + ' ' + d.title), h('div', { class: 'muted', style: late ? 'color:#B42318;font-weight:600' : '' }, (late ? '⚠️ ' + T.payLate : T.payDue) + ': ' + (d.due || T.noDue))),
+        h('div', { style: 'text-align:end' }, h('b', { dir: 'ltr' }, fmt(d.remaining, 2) + ' ¥'), h('div', { class: 'muted' }, T.payPaid + ' ' + fmt(d.paid, 2)))); })) : null,
     L.unproven.length ? h('div', { class: 'notice' }, T.unproven + ': ', L.unproven.map(u => h('a', { href: '#/items/' + u.id, style: 'margin-inline-end:8px' }, '#' + u.id))) : null,
     owner ? h('div', { class: 'card' }, h('b', {}, '💰 ' + T.addTransfer), h('div', { class: 'muted' }, T.addTransferHint),
       h('div', { class: 'grid2' }, h('label', { for: 'l-amt' }, T.amount, amt), h('label', { for: 'l-note' }, T.note, note)),
