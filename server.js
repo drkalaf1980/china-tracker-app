@@ -432,21 +432,30 @@ function remindAgent(ag) {
       continue;
     }
     const waiting = it.status === 'requested' ? mine.filter(x => x.status === 'offered').length : 0;
+    const approved = mine.find(x => x.status === 'approved');
+    if (it.status === 'requested' && approved && daysSince(approved.decided_at || it.updated_at) >= 1) {
+      agentLines.push(`#${it.id} ${it.title}: offer approved ${daysSince(approved.decided_at || it.updated_at)} day(s) ago but not bought yet. Please buy it.`);
+      ownerLines.push(`#${it.id} ${it.title}: وافقت على العرض ولسه ما اتشراش`);
+    }
+    if (it.status === 'bought' && daysSince(it.bought_at) >= STALL_DAYS && !it.tracking_no) {
+      agentLines.push(`#${it.id} ${it.title}: bought ${daysSince(it.bought_at)} days ago and not shipped yet. Please add the tracking number.`);
+      ownerLines.push(`#${it.id} ${it.title}: اتشرى من ${daysSince(it.bought_at)} يوم ولسه ما اتشحنش`);
+    }
     if (waiting) ownerLines.push(`#${it.id} ${it.title}: ${waiting} عرض سعر مستني موافقتك`);
-    if (it.status === 'requested' && daysSince(it.created_at) >= 1 && !waiting) {
+    if (it.status === 'requested' && daysSince(it.created_at) >= 1 && !waiting && !approved) {
       agentLines.push(`#${it.id} ${it.title}: new request waiting ${daysSince(it.created_at)} day(s). Please reply with an offer.`);
       ownerLines.push(`#${it.id} ${it.title}: لم يُشترَ بعد (${daysSince(it.created_at)} يوم)`);
     }
     if (miss.length) {
       agentLines.push(`#${it.id} ${it.title}: please upload ${miss.map(k => LABEL_EN[k]).join(', ')}.`);
       ownerLines.push(`#${it.id} ${it.title}: ناقص ${miss.map(k => LABEL_AR[k]).join('، ')}`);
-      notify(ag.id, `#${it.id}: missing ${miss.map(k => LABEL_EN[k]).join(', ')}`, it.id);
     }
     if (it.status === 'domestic' && daysSince(it.tracking_updated_at || it.domestic_at) >= STALL_DAYS) {
       ownerLines.push(`#${it.id} ${it.title}: الشحنة المحلية بدون تحديث منذ ${daysSince(it.tracking_updated_at || it.domestic_at)} يوم`);
       agentLines.push(`#${it.id} ${it.title}: domestic shipment has no update for ${daysSince(it.tracking_updated_at || it.domestic_at)} days. Please check with the supplier.`);
     }
   }
+  for (const l of agentLines) notify(ag.id, '⏰ ' + l, Number((/^#(\d+)/.exec(l) || [])[1]) || null);
   if (agentLines.length) sysMsg('Daily reminder:\n' + agentLines.map(l => '• ' + l).join('\n'), null, 'تذكير يومي أُرسل للوكيل:\n' + ownerLines.map(l => '• ' + l).join('\n'), ag.id);
   return { agentLines, ownerLines };
 }
@@ -997,6 +1006,12 @@ async function api(req, res, url, user) {
     return send(res, 200, { ok: true });
   }
 
+  if (p === '/api/alerts' && m === 'GET') { // small, polled often: unread notifications and items waiting for Dr. Mahmoud
+    const unread = q1('SELECT COUNT(*) n, MAX(id) last FROM notifications WHERE user_id=? AND COALESCE(read,0)=0', user.id);
+    const latest = unread.last ? q1('SELECT text,item_id FROM notifications WHERE id=?', unread.last) : null;
+    const awaiting = role === 'owner' ? q1("SELECT COUNT(DISTINCT i.id) n FROM items i JOIN quotes x ON x.item_id=i.id AND x.status='offered' WHERE i.status='requested' AND NOT EXISTS (SELECT 1 FROM quotes y WHERE y.item_id=i.id AND y.status='approved')").n : 0;
+    return send(res, 200, { unread: unread.n, last_id: unread.last || 0, latest, awaiting });
+  }
   if (p === '/api/notifications' && m === 'GET') return send(res, 200, q('SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 100', user.id));
   if (p === '/api/notifications/read' && m === 'POST') { run('UPDATE notifications SET read=1 WHERE user_id=?', user.id); return send(res, 200, {}); }
 

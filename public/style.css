@@ -71,3 +71,8 @@ a{color:var(--accent)}
 .paybox{border-radius:10px;padding:8px;text-align:center;background:#EEF2F1}.paybox span{display:block;font-size:12px;color:#3F5557}.paybox b{font-size:18px}.paybox.ok{background:#E3F2EC}.paybox.left{background:#FDEBD8}
 .payform{display:flex;flex-direction:column;gap:8px;border-top:1px dashed #D8D3C8;padding-top:10px}
 .confirmbox{display:flex;flex-direction:column;gap:8px;border:2px solid #E0A040}
+nav.tabs a{position:relative}.tbadge{display:none;position:absolute;top:-4px;left:calc(50% + 4px);min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#D92D20;color:#fff;font-size:11px;font-style:normal;font-weight:700;line-height:18px;box-sizing:border-box}
+.needsme{border:2px solid #E07A10!important;background:#FFF6EA!important}.needtag{display:inline-block;background:#E07A10;color:#fff;font-size:12px;font-weight:700;border-radius:8px;padding:2px 8px;margin-bottom:4px}
+.needbar{width:100%;text-align:start;font-weight:700;font-size:16px;cursor:pointer;font-family:inherit}
+.toast{position:fixed;left:12px;right:12px;top:calc(env(safe-area-inset-top) + 10px);z-index:70;background:#E07A10;color:#fff;border-radius:12px;padding:12px 14px;font-weight:600;text-decoration:none;box-shadow:0 6px 20px rgba(0,0,0,.25);white-space:pre-wrap;max-height:40vh;overflow:hidden}
+.unread{font-weight:700;color:#1B2426}

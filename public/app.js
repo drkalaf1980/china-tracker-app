@@ -135,9 +135,61 @@ async function boot() {
   try { ME = await api('/api/me'); } catch { ME = null; }
   render();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+  setInterval(checkAlerts, 15000); checkAlerts();
+  // Phones only allow sound after a tap: unlock it on the first one
+  document.addEventListener('click', () => { try { audioCtx(); } catch { /* no audio */ } }, { once: true });
   // Heartbeat while the app is open and visible, so the other side sees "online"
   setInterval(() => { if (ME && document.visibilityState === 'visible') api('/api/ping').catch(() => {}); }, 30000);
   document.addEventListener('visibilitychange', () => { if (ME && document.visibilityState === 'visible') api('/api/ping').catch(() => {}); });
+}
+
+// ---------- alerts: sound + phone notification + badges ----------
+let ALERT = { last_id: null, unread: 0, awaiting: 0 }, AC = null;
+const audioCtx = () => { if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)(); if (AC.state === 'suspended') AC.resume(); return AC; };
+function ding() {
+  try {
+    const c = audioCtx(), t = c.currentTime;
+    [[880, 0], [1320, 0.18], [880, 0.5], [1320, 0.68]].forEach(([f, at]) => { const o = c.createOscillator(), g = c.createGain(); o.type = 'sine'; o.frequency.value = f; g.gain.setValueAtTime(0.0001, t + at); g.gain.exponentialRampToValueAtTime(0.35, t + at + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + at + 0.16); o.connect(g).connect(c.destination); o.start(t + at); o.stop(t + at + 0.18); });
+  } catch { /* no audio */ }
+  if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+}
+async function osNotify(text, itemId) {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  const opts = { body: text, icon: '/icon.svg', tag: 'ct-' + Date.now(), data: { url: itemId ? '#/items/' + itemId : '#/' } };
+  try { const reg = await navigator.serviceWorker.getRegistration(); if (reg) return reg.showNotification(T.appName, opts); } catch { /* fall back */ }
+  try { new Notification(T.appName, opts); } catch { /* not allowed here */ }
+}
+function toast(text, href) {
+  document.querySelectorAll('.toast').forEach(x => x.remove());
+  const el = h('a', { class: 'toast', href: href || (ME.role === 'owner' ? '#/report' : '#/tasks'), onclick: () => el.remove() }, '🔔 ' + text);
+  document.body.append(el); setTimeout(() => el.remove(), 9000);
+}
+function paintBadges() {
+  if (!ME) return;
+  const set = (tab, n) => { const b = document.querySelector(`nav.tabs a[data-tab="${tab}"] .tbadge`); if (b) { b.textContent = n > 0 ? (n > 99 ? '99+' : String(n)) : ''; b.style.display = n > 0 ? 'inline-block' : 'none'; } };
+  if (ME.role === 'owner') { set('items', ALERT.awaiting); set('report', ALERT.unread); } else set('tasks', ALERT.unread);
+}
+async function checkAlerts() {
+  if (!ME || ME.pending) return;
+  try {
+    const A = await api('/api/alerts');
+    const first = ALERT.last_id === null;
+    const fresh = !first && A.last_id > ALERT.last_id && A.unread > 0;
+    const moreWaiting = !first && A.awaiting > ALERT.awaiting;
+    ALERT = A; paintBadges();
+    if (fresh || moreWaiting) {
+      ding();
+      const text = (A.latest && A.latest.text) || T.awaitingAlert.replace('{n}', A.awaiting);
+      toast(text, A.latest && A.latest.item_id ? '#/items/' + A.latest.item_id : null);
+      if (document.hidden) osNotify(text, A.latest && A.latest.item_id);
+      if (!document.querySelector('.modal') && ['items', 'tasks'].includes(route().page)) render(); // show the new state right away
+    }
+  } catch { /* offline */ }
+}
+function notifyCard() {
+  if (!('Notification' in window) || Notification.permission === 'granted') return null;
+  return h('div', { class: 'notice row between' }, h('span', {}, '🔔 ' + (Notification.permission === 'denied' ? T.notifBlocked : T.notifAsk)),
+    Notification.permission === 'denied' ? null : h('button', { class: 'btn small primary', onclick: async () => { audioCtx(); await Notification.requestPermission(); ding(); render(); } }, T.notifOn));
 }
 
 function shell(title, sub, body, extra) {
@@ -151,8 +203,9 @@ function shell(title, sub, body, extra) {
       h('button', { class: 'btn small', onclick: async () => { await api('/api/logout', { method: 'POST' }); ME = null; render(); } }, T.logout)),
     h('main', {}, body),
     ...(extra ? [extra] : []),
-    h('nav', { class: 'tabs' }, tabsFor().map(t => h('a', { href: '#/' + t, class: page === t ? 'on' : '' }, T.tabs[t])))
+    h('nav', { class: 'tabs' }, tabsFor().map(t => h('a', { href: '#/' + t, class: page === t ? 'on' : '', 'data-tab': t }, T.tabs[t], h('i', { class: 'tbadge' }))))
   );
+  paintBadges();
 }
 
 async function render() {
@@ -336,19 +389,24 @@ const GROUP_LABEL = () => ({ all: T.all, requested: T.status.requested, transit:
 
 async function renderItems() {
   const items = await api('/api/items');
+  const needsMe = (i) => ME.role === 'owner' && i.status === 'requested' && i.quotes.some(x => x.status === 'offered') && !i.quotes.some(x => x.status === 'approved');
+  items.sort((a, b) => needsMe(b) - needsMe(a));
+  const nMe = items.filter(needsMe).length;
   const count = (g) => items.filter(i => GROUPS[g].includes(i.status)).length;
   const listEl = h('div', { style: 'display:flex;flex-direction:column;gap:10px' });
-  const draw = () => listEl.replaceChildren(...items.filter(i => !GROUPS[FILTER] || GROUPS[FILTER].includes(i.status)).map(itemRow), items.length ? '' : h('div', { class: 'muted' }, T.empty));
+  const draw = () => listEl.replaceChildren(...items.filter(i => FILTER === 'mine' ? needsMe(i) : (!GROUPS[FILTER] || GROUPS[FILTER].includes(i.status))).map(itemRow), items.length ? '' : h('div', { class: 'muted' }, T.empty));
   const chips = h('div', { class: 'chips' }, Object.keys(GROUPS).map(g => h('button', { class: 'chip' + (FILTER === g ? ' on' : ''), onclick: (e) => { FILTER = g; chips.querySelectorAll('.chip').forEach(c => c.classList.remove('on')); e.target.classList.add('on'); draw(); } }, GROUP_LABEL()[g])));
   shell(T.tabs.items, null, [
+    nMe ? h('button', { class: 'alert needbar', onclick: () => { FILTER = FILTER === 'mine' ? 'all' : 'mine'; chips.querySelectorAll('.chip').forEach(c => c.classList.remove('on')); draw(); } }, '⏳ ' + T.awaitingAlert.replace('{n}', fmt(nMe))) : null,
     h('div', { class: 'grid4' }, [['requested', T.status.requested], ['transit', T.status.domestic], ['waiting', T.need.warehouse_photo], ['ready', T.status.qc_ok]].map(([g, l]) => h('div', { class: 'stat' }, h('b', {}, count(g)), h('span', {}, l)))),
     chips, listEl]);
   draw();
 }
 function itemRow(i) {
-  return h('a', { href: '#/items/' + i.id, class: 'card', style: 'flex-direction:row;align-items:center;text-decoration:none;color:inherit' },
+  const me = ME.role === 'owner' && i.status === 'requested' && i.quotes.some(x => x.status === 'offered') && !i.quotes.some(x => x.status === 'approved');
+  return h('a', { href: '#/items/' + i.id, class: 'card' + (me ? ' needsme' : ''), style: 'flex-direction:row;align-items:center;text-decoration:none;color:inherit' },
     i.image ? h('img', { loading: 'lazy', decoding: 'async', class: 'thumb', src: fileUrl(i.image), alt: '' }) : h('div', { class: 'thumb' }, '#' + i.id),
-    h('div', { class: 'grow' }, h('div', { style: 'font-weight:600' }, '#' + i.id + ' · ' + i.title),
+    h('div', { class: 'grow' }, me ? h('span', { class: 'needtag' }, '⏳ ' + T.needsYou) : null, h('div', { style: 'font-weight:600' }, '#' + i.id + ' · ' + i.title),
       h('div', { class: i.missing.length ? 'err' : 'muted' }, i.missing.length ? T.missingTitle + ': ' + i.missing.map(k => T.need[k]).join('، ') : (i.supplier ? i.supplier.name : '')),
       i.status === 'requested' ? h('div', { class: 'quotehint' }, quoteHint(i)) : null,
       MULTI() ? h('div', { class: 'muted' }, '👤 ' + (i.agent_name || (i.invited || []).map(x => x.name).join(' · '))) : null),
@@ -568,14 +626,16 @@ async function renderTasks() {
   const items = await api('/api/items');
   const todo = items.filter(i => (i.missing.length || i.status === 'requested') && !['arrived', 'rated'].includes(i.status));
   const notes = await api('/api/notifications');
+  if (notes.some(n => !n.read)) api('/api/notifications/read', { method: 'POST' }).then(() => { ALERT.unread = 0; paintBadges(); }).catch(() => {});
   const bal = await balanceStrip(null, () => renderTasks());
   shell(T.tabs.tasks, todo.length + ' items need action', [
+    notifyCard(),
     bal,
     todo.length ? todo.map(i => h('a', { href: '#/items/' + i.id, class: 'card', style: 'text-decoration:none;color:inherit' },
       h('div', { class: 'row between' }, h('b', {}, '#' + i.id + ' ' + i.title), badge(i.status)),
       i.status === 'requested' ? h('div', {}, i.quotes.some(x => x.status === 'approved') ? T.tasksHintApproved : i.quote_requested_at ? T.tasksHintQuote + (i.spec_request ? '\n' + specFor(i) : '') : T.tasksHintNew) : null,
       i.missing.length ? h('div', { class: 'err' }, T.missingTitle + ': ' + i.missing.map(k => T.need[k]).join(', ')) : null)) : h('div', { class: 'good' }, T.allDone || 'All done. Thank you!'),
-    h('div', { class: 'card' }, h('b', {}, T.notifications), notes.slice(0, 15).map(n => h('div', { class: 'muted', style: 'white-space:pre-wrap' }, when(n.created_at) + ' · ' + n.text)))
+    h('div', { class: 'card' }, h('b', {}, T.notifications), notes.slice(0, 15).map(n => h('div', { class: n.read ? 'muted' : 'unread', style: 'white-space:pre-wrap' }, when(n.created_at) + ' · ' + n.text)))
   ]);
 }
 
@@ -663,8 +723,10 @@ async function renderLedger() {
 async function renderReport() {
   const R = await api('/api/report');
   const notes = await api('/api/notifications');
+  if (notes.some(n => !n.read)) api('/api/notifications/read', { method: 'POST' }).then(() => { ALERT.unread = 0; paintBadges(); }).catch(() => {});
   const rate = h('input', { id: 'r-rate', type: 'number', step: 'any', value: ME.settings.egp_per_rmb || '' });
   shell(T.tabs.report, T.week, [
+    notifyCard(),
     h('div', { class: 'card grid2', style: 'display:grid' },
       h('div', {}, h('div', { class: 'muted' }, T.newItems), h('b', { style: 'font-size:20px' }, fmt(R.new_this_week))),
       h('div', {}, h('div', { class: 'muted' }, T.toWarehouse), h('b', { style: 'font-size:20px' }, fmt(R.to_warehouse_this_week))),
@@ -672,7 +734,7 @@ async function renderReport() {
       h('div', {}, h('div', { class: 'muted' }, T.commission), h('b', { style: 'font-size:20px' }, fmt(R.commission_week_rmb) + ' ¥'))),
     R.attention.length ? h('div', { class: 'alert' }, h('b', {}, T.attention), R.attention.map(a => h('div', {}, h('a', { href: '#/items/' + a.id }, '#' + a.id + ' ' + a.title), ': ' + a.missing.map(k => T.need[k]).join('، ')))) : null,
     R.consolidation ? h('div', { class: 'good' }, h('b', {}, T.consolidate), h('div', {}, T.consolidateText.replace('{ready}', R.consolidation.ready.map(x => '#' + x.id).join('، ') || '—').replace('{soon}', R.consolidation.soon.map(x => '#' + x.id).join('، ') || '—'))) : null,
-    h('div', { class: 'card' }, h('b', {}, T.notifications), notes.slice(0, 20).map(n => h('div', { class: 'muted', style: 'white-space:pre-wrap' }, when(n.created_at) + ' · ' + n.text)),
+    h('div', { class: 'card' }, h('b', {}, T.notifications), notes.slice(0, 20).map(n => h('div', { class: n.read ? 'muted' : 'unread', style: 'white-space:pre-wrap' }, when(n.created_at) + ' · ' + n.text)),
       h('button', { class: 'btn', onclick: async () => { await api('/api/reminders/run', { method: 'POST' }); renderReport(); } }, T.runReminders)),
     R.per_agent.length > 1 ? h('div', { class: 'card' }, h('b', {}, T.perAgent),
       h('div', { class: 'cmp' }, h('table', {}, h('thead', {}, h('tr', {}, [T.agent, T.openOrders, T.offersN, T.approvedN, T.spent, T.score].map(x => h('th', {}, x)))),
