@@ -160,11 +160,20 @@ function newSession(req, res, userId, deviceId) {
   run('INSERT INTO sessions(token_hash,user_id,device_id,created_at,expires_at) VALUES(?,?,?,?,?)', sha(t), userId, deviceId, now(), new Date(Date.now() + SESSION_DAYS * 86400000).toISOString());
   setCookie(req, res, 'tok', t, SESSION_DAYS * 86400);
 }
-function deviceFor(req, res, user) {
-  let dev = cookies(req).dev;
-  if (!/^[a-f0-9]{64}$/.test(dev || '')) { dev = token(); setCookie(req, res, 'dev', dev, 2 * 365 * 86400); }
+// The device id is kept twice: in the "dev" cookie and in the browser's localStorage (sent with the login).
+// Some browsers/cleaners wipe cookies when closed; the localStorage copy then still recognizes the device.
+const isDevId = (x) => /^[a-f0-9]{64}$/.test(String(x || ''));
+function deviceFor(req, res, user, bodyDev) {
+  let dev = isDevId(cookies(req).dev) ? cookies(req).dev : isDevId(bodyDev) ? String(bodyDev) : token();
+  setCookie(req, res, 'dev', dev, 400 * 86400); // refreshed on every login (browsers cap cookies at 400 days)
+  res.devId = dev;
   const d = q1('SELECT * FROM devices WHERE user_id=? AND dev_hash=?', user.id, sha(dev));
   if (d) return d;
+  // Both copies lost (cookies and site data cleared): the same person, with the same browser and computer
+  // and from the same internet address as an already-approved device, is that device again.
+  const ip = clientIp(req), name = deviceName(req.headers['user-agent']);
+  const same = q1("SELECT * FROM devices WHERE user_id=? AND status='approved' AND name=? AND (ip=? OR last_ip=?) ORDER BY COALESCE(last_seen,created_at) DESC LIMIT 1", user.id, name, ip, ip);
+  if (same) { run('UPDATE devices SET dev_hash=?, last_ip=? WHERE id=?', sha(dev), ip, same.id); return q1('SELECT * FROM devices WHERE id=?', same.id); }
   // Dr. Mahmoud's first device is approved automatically (nobody else could approve it)
   const auto = user.role === 'owner' && !q1("SELECT 1 FROM devices WHERE user_id=? AND status='approved'", user.id);
   const info = run('INSERT INTO devices(user_id,dev_hash,name,ip,status,created_at,last_ip) VALUES(?,?,?,?,?,?,?)', user.id, sha(dev), deviceName(req.headers['user-agent']), clientIp(req), auto ? 'approved' : 'pending', now(), clientIp(req));
@@ -699,11 +708,11 @@ async function api(req, res, url, user) {
     if (!u) { recordFail(ip, r0); return send(res, 401, { error: 'bad_pin' }); }
     FAILS.delete('ip:' + ip);
     if (!u.pin_hash.startsWith('s1$') || u.pin_weak == null) run('UPDATE users SET pin_hash=?, pin_weak=? WHERE id=?', hashPin(pin), pinWeak(pin), u.id);
-    let d = deviceFor(req, res, u);
+    let d = deviceFor(req, res, u, b.dev);
     if (d.status === 'rejected' || d.status === 'removed') { run("UPDATE devices SET status='pending', decided_at=NULL, last_ip=? WHERE id=?", ip, d.id); d = { ...d, status: 'pending' }; }
     if (d.status === 'pending') notifyOwner(`📱 جهاز جديد بيطلب يدخل: ${u.role === 'owner' ? 'حسابك' : u.name} · ${d.name} · ${ip}. وافق أو ارفض من «التقرير».`);
     newSession(req, res, u.id, d.id);
-    return send(res, 200, { role: u.role, name: u.name, pending: d.status !== 'approved' });
+    return send(res, 200, { role: u.role, name: u.name, pending: d.status !== 'approved', dev: res.devId });
   }
   if (!user) return send(res, 401, { error: 'login' });
   const role = user.role;
@@ -715,7 +724,7 @@ async function api(req, res, url, user) {
   }
   const pubUser = { id: user.id, role, name: user.name, pin_weak: !!user.pin_weak, lang: user.lang || (role === 'agent' ? 'zh' : 'ar') };
 
-  if (p === '/api/me') return send(res, 200, { ...pubUser, ai: ai.enabled,
+  if (p === '/api/me') return send(res, 200, { ...pubUser, dev: isDevId(cookies(req).dev) ? cookies(req).dev : undefined, ai: ai.enabled,
     pending_devices: role === 'owner' ? q1("SELECT COUNT(*) n FROM devices WHERE status='pending'").n : undefined, commission: role === 'agent' ? commissionFor(user.id) : undefined,
     agents: role === 'owner' ? agentList().map(a => ({ ...a, commission: commissionFor(a.id) })) : undefined,
     settings: { commission: defaultCommission(), egp_per_rmb: Number(getSetting('egp_per_rmb')) } });
