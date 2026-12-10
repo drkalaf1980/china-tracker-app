@@ -133,6 +133,8 @@ window.addEventListener('hashchange', () => { window.scrollTo(0, 0); render(); }
 
 async function boot() {
   try { ME = await api('/api/me'); } catch { ME = null; }
+  // Keep a copy of this browser's device id, so it is still recognized if its cookies get cleared
+  try { if (ME && ME.dev) localStorage.setItem('dev', ME.dev); } catch { /* private mode */ }
   render();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
   setInterval(checkAlerts, 15000); checkAlerts();
@@ -245,7 +247,10 @@ function renderLogin() {
     h('main', {}, h('div', { class: 'card' }, h('div', {}, 'من أنت؟ · Who are you? · 你是谁？'), chips,
       h('label', { for: 'pin' }, 'الرقم السري · PIN · 密码', pin), err,
       h('button', { class: 'btn primary', onclick: async () => {
-        try { await api('/api/login', { method: 'POST', body: { role, pin: pin.value } }); ME = await api('/api/me'); location.hash = ''; render(); }
+        try {
+          let dev = null; try { dev = localStorage.getItem('dev'); } catch { /* private mode */ }
+          const r = await api('/api/login', { method: 'POST', body: { role, pin: pin.value, dev } });
+          try { if (r && r.dev) localStorage.setItem('dev', r.dev); } catch { /* private mode */ } ME = await api('/api/me'); location.hash = ''; render(); }
         catch (e) {
           err.textContent = e.status === 429 ? 'محاولات غلط كتير، جرّب بعد ' + Math.ceil((e.data.retry_after || 900) / 60) + ' دقيقة · Too many tries, wait ' + Math.ceil((e.data.retry_after || 900) / 60) + ' min'
             : 'الرقم السري غير صحيح · Wrong PIN';
