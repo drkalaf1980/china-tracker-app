@@ -104,3 +104,13 @@ window.I18N = {
   Object.assign(window.I18N.en, { langName: 'English', voice: 'Voice', recording: 'tap to send', micDenied: 'Microphone is blocked. Please allow it in the browser settings.', tasksHintApproved: 'Offer approved: buy it, then mark as bought.', tasksHintQuote: 'Dr. Mahmoud asks for specifications and a price offer: open and press "Add offer".', tasksHintNew: 'New request: find the best offer and add it as an offer.', original: 'Original' });
   Object.assign(window.I18N.ar, { langName: 'عربي', voice: 'صوت', recording: 'دوس للإرسال', micDenied: 'المايك مقفول. اسمح بيه من إعدادات المتصفح.', original: 'الأصل' });
 })();
+// Supplier self-registration links (owner screens)
+(function () {
+  const F = (o) => o;
+  Object.assign(window.I18N.ar, { invNew: 'رابط تسجيل مورد', invLabel: 'هتشتري منه إيه؟ (عشان تعرفه)', invLabelPh: 'مثال: فلاش لامب', invMake: 'اعمل الرابط', copy: 'نسخ الرابط', copied: 'اتنسخ', done: 'تمام', invHint: 'ابعته للمورد على WeChat. بيشتغل مرة واحدة بس ولمدة ٧ أيام.', invTooMany: 'عندك روابط مفتوحة كتير. الغي القديمة الأول.', invOpen: 'روابط لسه ما اتملتش', invUntil: 'شغال لحد', revoke: 'إلغاء', sureRevoke: 'متأكد؟ دوس تاني', supPending: 'مستني موافقتك', supSent: 'المورد بعتها', supApprove: 'موافق، ضيفه', supProductTitle: 'المنتج اللي بنشتريه منه', supShow: 'البيانات',
+    supF: F({ contact_name: 'الشخص', phone: 'الموبايل', wechat: 'WeChat', email: 'الإيميل', address: 'العنوان', products: 'بيبيع', bank_name: 'البنك', account_name: 'اسم الحساب', bank_account: 'رقم الحساب', alipay: 'Alipay', notes: 'ملاحظات' }) });
+  const en = { invNew: 'Supplier sign-up link', invLabel: 'What will you buy from them?', invLabelPh: 'e.g. flash lamp', invMake: 'Make link', copy: 'Copy link', copied: 'Copied', done: 'Done', invHint: 'Send it on WeChat. It works once, for 7 days.', invTooMany: 'Too many open links. Revoke old ones first.', invOpen: 'Links not used yet', invUntil: 'valid until', revoke: 'Revoke', sureRevoke: 'Sure? Tap again', supPending: 'Waiting for approval', supSent: 'Sent by supplier', supApprove: 'Approve', supProductTitle: 'Product we buy', supShow: 'Details',
+    supF: { contact_name: 'Contact', phone: 'Mobile', wechat: 'WeChat', email: 'Email', address: 'Address', products: 'Sells', bank_name: 'Bank', account_name: 'Account name', bank_account: 'Account no.', alipay: 'Alipay', notes: 'Notes' } };
+  Object.assign(window.I18N.en, en);
+  if (window.I18N.zh) Object.assign(window.I18N.zh, en);
+})();

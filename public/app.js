@@ -167,7 +167,7 @@ function toast(text, href) {
 function paintBadges() {
   if (!ME) return;
   const set = (tab, n) => { const b = document.querySelector(`nav.tabs a[data-tab="${tab}"] .tbadge`); if (b) { b.textContent = n > 0 ? (n > 99 ? '99+' : String(n)) : ''; b.style.display = n > 0 ? 'inline-block' : 'none'; } };
-  if (ME.role === 'owner') { set('items', ALERT.awaiting); set('report', ALERT.unread); } else set('tasks', ALERT.unread);
+  if (ME.role === 'owner') { set('items', ALERT.awaiting); set('report', ALERT.unread); set('suppliers', ALERT.pending_suppliers || 0); } else set('tasks', ALERT.unread);
 }
 async function checkAlerts() {
   if (!ME || ME.pending) return;
@@ -640,14 +640,65 @@ async function renderTasks() {
 }
 
 // ---------- suppliers ----------
+const safeHref = (u) => /^https?:\/\//i.test(String(u || '')) ? u : null;
+const supTitle = (s) => s.name + (s.product_title || s.products ? ' — ' + (s.product_title || s.products) : '');
+function supDetails(s) {
+  const line = (k, v, ltr) => v ? h('div', { class: 'row', style: 'gap:6px;align-items:flex-start' }, h('span', { class: 'muted', style: 'min-width:92px' }, T.supF[k]), h('span', { dir: ltr ? 'ltr' : null, style: 'word-break:break-all' }, v)) : null;
+  return h('div', { class: 'supdet' }, line('contact_name', s.contact_name), line('phone', s.phone, 1), line('wechat', s.wechat, 1), line('email', s.email, 1), line('address', s.address), line('products', s.products),
+    line('bank_name', s.bank_name), line('account_name', s.account_name), line('bank_account', s.bank_account, 1), line('alipay', s.alipay, 1), line('notes', s.notes));
+}
+function inviteDialog(reload) {
+  const label = h('input', { placeholder: T.invLabelPh, maxlength: 60 });
+  const out = h('div', {});
+  const md = modal(h('b', {}, '🔗 ' + T.invNew), h('label', {}, T.invLabel, label), out,
+    h('button', { class: 'btn primary', onclick: async (e) => {
+      e.currentTarget.remove();
+      try {
+        const r = await api('/api/supplier-invites', { method: 'POST', body: { label: label.value } });
+        label.disabled = true;
+        const box = h('input', { value: r.url, readonly: true, dir: 'ltr', onclick: (ev) => ev.target.select() });
+        const copyBtn = h('button', { class: 'btn primary grow', onclick: async () => { try { await navigator.clipboard.writeText(r.url); } catch { box.select(); document.execCommand('copy'); } copyBtn.textContent = '✓ ' + T.copied; } }, '📋 ' + T.copy);
+        out.replaceChildren(box, h('div', { class: 'row' }, copyBtn, h('button', { class: 'btn grow', onclick: () => { md.remove(); reload(); } }, T.done)), h('div', { class: 'muted' }, T.invHint));
+      } catch (err) { out.replaceChildren(h('div', { class: 'err' }, err.message === 'too_many_open' ? T.invTooMany : err.message)); }
+    } }, T.invMake));
+}
 async function renderSuppliers() {
-  const sups = await api('/api/suppliers');
-  shell(T.tabs.suppliers, null, sups.length ? sups.map(s => h('div', { class: 'card' },
-    h('div', { class: 'row between' }, h('div', {}, h('b', { dir: 'ltr' }, s.name), h('div', { class: 'muted' }, s.platform + ' · ' + s.orders + ' ' + T.orders + (MULTI() && s.agents && s.agents.length ? ' · 👤 ' + s.agents.join('، ') : ''))),
-      h('span', { class: 'badge', style: 'background:' + (s.score == null ? '#5C6668' : s.score >= 8 ? '#0E7C66' : s.score >= 6 ? '#2459A6' : '#9B1C1C') }, s.score == null ? '—' : fmt(s.score, 1) + '/10')),
-    s.avg_domestic_days != null ? h('div', { class: 'muted' }, T.avgDays + ': ' + fmt(s.avg_domestic_days, 1)) : null,
-    s.link ? h('a', { href: s.link, target: '_blank', rel: 'noopener' }, s.link) : null,
-    s.warn ? h('div', { class: 'alert' }, T.warn) : null)) : h('div', { class: 'muted' }, T.empty));
+  const owner = ME.role === 'owner';
+  const [sups, invites] = await Promise.all([api('/api/suppliers'), owner ? api('/api/supplier-invites').catch(() => []) : []]);
+  const reload = () => renderSuppliers();
+  const pending = sups.filter(s => s.status === 'pending'), active = sups.filter(s => s.status !== 'pending');
+  const openInv = invites.filter(i => i.status === 'open');
+  const top = owner ? [
+    h('button', { class: 'btn primary', onclick: () => inviteDialog(reload) }, '🔗 ' + T.invNew),
+    openInv.length ? h('div', { class: 'card' }, h('b', {}, T.invOpen + ' (' + openInv.length + ')'),
+      openInv.map(i => h('div', { class: 'row between' }, h('div', { class: 'grow' }, h('div', {}, i.label || '—'), h('div', { class: 'muted' }, T.invUntil + ' ' + new Date(i.expires_at).toLocaleDateString('ar-EG'))),
+        h('button', { class: 'btn small', onclick: (e) => { const bt = e.currentTarget; if (!bt.dataset.sure) { bt.dataset.sure = 1; bt.textContent = T.sureRevoke; return; } api('/api/supplier-invites/' + i.id + '/revoke', { method: 'POST' }).then(reload); } }, T.revoke)))) : null,
+    pending.map(s => {
+      const pt = h('input', { value: s.product_title || s.products || '', maxlength: 100 });
+      return h('div', { class: 'card', style: 'border-color:#E8B56A;background:#FFFBF3' },
+        h('div', { class: 'row between' }, h('b', { dir: 'auto' }, supTitle(s)), h('span', { class: 'badge', style: 'background:#B45309' }, '⏳ ' + T.supPending)),
+        h('div', { class: 'muted' }, T.supSent + ' ' + new Date(s.created_at).toLocaleString('ar-EG')),
+        supDetails(s), safeHref(s.link) ? h('a', { href: safeHref(s.link), target: '_blank', rel: 'noopener noreferrer', dir: 'ltr' }, s.link) : null,
+        h('label', {}, T.supProductTitle, pt),
+        h('div', { class: 'row' },
+          h('button', { class: 'btn primary grow', onclick: async () => { await api('/api/suppliers/' + s.id + '/approve', { method: 'POST', body: { product_title: pt.value } }); reload(); } }, '✓ ' + T.supApprove),
+          h('button', { class: 'btn grow', onclick: (e) => { const bt = e.currentTarget; if (!bt.dataset.sure) { bt.dataset.sure = 1; bt.textContent = T.sureDelete; return; } api('/api/suppliers/' + s.id + '/reject', { method: 'POST' }).then(reload); } }, T.reject)));
+    })] : [];
+  const list = active.map(s => {
+    const det = supDetails(s); det.style.display = 'none';
+    const hasDet = det.childNodes.length > 0;
+    return h('div', { class: 'card' },
+      h('div', { class: 'row between' }, h('div', { class: 'grow' }, h('b', { dir: 'auto' }, supTitle(s)), h('div', { class: 'muted' }, [s.platform, s.orders + ' ' + T.orders].filter(Boolean).join(' · ') + (MULTI() && s.agents && s.agents.length ? ' · 👤 ' + s.agents.join('، ') : ''))),
+        h('span', { class: 'badge', style: 'background:' + (s.score == null ? '#5C6668' : s.score >= 8 ? '#0E7C66' : s.score >= 6 ? '#2459A6' : '#9B1C1C') }, s.score == null ? '—' : fmt(s.score, 1) + '/10')),
+      s.avg_domestic_days != null ? h('div', { class: 'muted' }, T.avgDays + ': ' + fmt(s.avg_domestic_days, 1)) : null,
+      safeHref(s.link) ? h('a', { href: safeHref(s.link), target: '_blank', rel: 'noopener noreferrer', dir: 'ltr' }, s.link) : null,
+      s.warn ? h('div', { class: 'alert' }, T.warn) : null,
+      det,
+      h('div', { class: 'row' },
+        hasDet ? h('button', { class: 'btn small', onclick: () => { det.style.display = det.style.display === 'none' ? '' : 'none'; } }, T.supShow) : null,
+        owner ? h('button', { class: 'btn small', onclick: async () => { const v = prompt(T.supProductTitle, s.product_title || s.products || ''); if (v == null) return; await api('/api/suppliers/' + s.id, { method: 'PATCH', body: { product_title: v } }); reload(); } }, '✏️ ' + T.supProductTitle) : null));
+  });
+  shell(T.tabs.suppliers, null, [...top, ...(list.length ? list : (pending.length ? [] : [h('div', { class: 'muted' }, T.empty)]))]);
 }
 
 // ---------- ledger ----------
