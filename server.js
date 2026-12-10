@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, kind TEXT, item_id INT
 CREATE TABLE IF NOT EXISTS ai_checks(id INTEGER PRIMARY KEY, item_id INTEGER, proof_id INTEGER, kind TEXT, result TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS quotes(id INTEGER PRIMARY KEY, item_id INTEGER, supplier_name TEXT, platform TEXT, link TEXT, specs TEXT, specs_ar TEXT,
   unit_price_rmb REAL, moq INTEGER, domestic_ship_rmb REAL, lead_days INTEGER, file TEXT, note TEXT, status TEXT DEFAULT 'offered', decision_note TEXT, by_role TEXT, created_at TEXT, decided_at TEXT);
+CREATE TABLE IF NOT EXISTS supplier_invites(id INTEGER PRIMARY KEY, token_hash TEXT UNIQUE, label TEXT, status TEXT DEFAULT 'open', created_at TEXT, expires_at TEXT, used_at TEXT, used_ip TEXT, supplier_id INTEGER);
 CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY, role TEXT, item_id INTEGER, text TEXT, read INTEGER DEFAULT 0, created_at TEXT);
 `);
 
@@ -51,7 +52,7 @@ if (/role TEXT UNIQUE/.test((q1sql("SELECT sql FROM sqlite_master WHERE name='us
     DROP TABLE users; ALTER TABLE users_v2 RENAME TO users; COMMIT;`);
 }
 // Columns added after the first release
-for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTEGER'], ['ledger', 'agent_id INTEGER'], ['quotes', 'agent_id INTEGER'], ['notifications', 'user_id INTEGER'], ['users', 'last_seen TEXT'], ['users', 'pin_weak INTEGER'], ['users', 'lang TEXT'], ['ledger', 'pay_kind TEXT'], ['ledger', 'status TEXT'], ['ledger', 'confirmed_at TEXT'], ['items', 'pay_due TEXT'], ['messages', 'body_zh TEXT'], ['quotes', 'specs_zh TEXT'], ['items', 'spec_request_zh TEXT'], ['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT']]) {
+for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTEGER'], ['ledger', 'agent_id INTEGER'], ['quotes', 'agent_id INTEGER'], ['notifications', 'user_id INTEGER'], ['users', 'last_seen TEXT'], ['users', 'pin_weak INTEGER'], ['users', 'lang TEXT'], ['ledger', 'pay_kind TEXT'], ['ledger', 'status TEXT'], ['ledger', 'confirmed_at TEXT'], ['items', 'pay_due TEXT'], ['messages', 'body_zh TEXT'], ['quotes', 'specs_zh TEXT'], ['items', 'spec_request_zh TEXT'], ['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT'], ...['contact_name', 'phone', 'wechat', 'email', 'address', 'bank_name', 'bank_account', 'account_name', 'alipay', 'products', 'notes', 'status', 'source', 'submitted_ip', 'approved_at'].map(c => ['suppliers', c + ' TEXT']), ['suppliers', 'invite_id INTEGER'], ['suppliers', 'product_title TEXT']]) {
   try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${c}`); } catch { /* already there */ }
 }
 const now = () => new Date().toISOString();
@@ -226,6 +227,93 @@ function recordFail(ip, role) {
   recent('ip:' + ip).push(Date.now()); recent('role:' + role).push(Date.now());
   const n = recent('ip:' + ip).length, r = recent('role:' + role).length;
   if (n === 5 || r === 20) notifyOwner(`🔒 محاولات دخول غلط كتير (${role === 'owner' ? 'حسابك' : 'حساب وكيل'}) من ${ip}. الدخول اتقفل ١٥ دقيقة.`);
+}
+
+// ---------- supplier self-registration links ----------
+// Dr. Mahmoud makes a link and sends it on WeChat. The supplier fills in their own details once.
+// The link is a 256-bit random secret; only its hash is stored. It works once, expires, can be revoked,
+// and the page behind it can only send one new supplier, which stays "pending" until he approves it.
+const INVITE_DAYS = 7;
+const MAX_OPEN_INVITES = 30;
+const HITS = new Map();
+function tooMany(key, limit, windowMs) { // true once a key went over its limit in the window
+  const t = Date.now(); const a = (HITS.get(key) || []).filter(x => t - x < windowMs); a.push(t); HITS.set(key, a);
+  return a.length > limit;
+}
+setInterval(() => { const t = Date.now(); for (const [k, a] of HITS) if (!a.length || t - a[a.length - 1] > 3600000) HITS.delete(k); }, 600000).unref();
+const inviteToken = () => crypto.randomBytes(32).toString('base64url'); // 43 characters
+const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
+function openInvite(tok) {
+  if (!TOKEN_RE.test(tok || '')) return null;
+  run("UPDATE supplier_invites SET status='expired' WHERE status='open' AND expires_at<?", now());
+  return q1("SELECT * FROM supplier_invites WHERE token_hash=? AND status='open' AND expires_at>=?", sha(tok), now()) || null;
+}
+// Every field: text only, trimmed, no control characters, with a length limit and a pattern
+const SUP_FIELDS = {
+  name: { max: 100, req: true },
+  contact_name: { max: 60 },
+  phone: { max: 30, req: true, re: /^[+0-9 ()\-]{5,30}$/ },
+  wechat: { max: 50, re: /^[A-Za-z0-9_\-+.@ ]{2,50}$/ },
+  email: { max: 100, re: /^[^\s@<>"']{1,64}@[^\s@<>"']{1,60}\.[A-Za-z]{2,24}$/ },
+  address: { max: 300 },
+  link: { max: 500, re: /^https?:\/\/[^\s<>"']{3,490}$/i },
+  products: { max: 300, req: true },
+  bank_name: { max: 100 },
+  account_name: { max: 100 },
+  bank_account: { max: 40, re: /^[0-9A-Za-z \-]{4,40}$/ },
+  alipay: { max: 100, re: /^[^\s<>"']{3,100}$/ },
+  notes: { max: 500 },
+};
+function cleanSupplier(b) {
+  const out = {}, bad = [];
+  for (const [k, f] of Object.entries(SUP_FIELDS)) {
+    const v = b[k];
+    if (v != null && typeof v !== 'string') { bad.push(k); continue; }
+    const t = String(v || '').normalize('NFC').replace(/[\u0000-\u0008\u000B-\u001F\u007F​-‏‪-‮⁦-⁩]/g, '').trim();
+    if (!t) { if (f.req) bad.push(k); out[k] = ''; continue; }
+    if (t.length > f.max || (f.re && !f.re.test(t))) { bad.push(k); continue; }
+    out[k] = t;
+  }
+  return { out, bad };
+}
+async function publicInvite(req, res, url) {
+  const ip = clientIp(req), m = req.method;
+  const tok = url.pathname.slice('/api/invite/'.length);
+  // Limits: 30 requests per address per 15 minutes; 10 wrong links per address; 200 wrong links in all
+  if (tooMany('inv:' + ip, 30, WINDOW)) return send(res, 429, { error: 'slow_down' });
+  if ((HITS.get('invbad:' + ip) || []).filter(x => Date.now() - x < WINDOW).length >= 10) return send(res, 429, { error: 'slow_down' });
+  if ((HITS.get('invbad:all') || []).filter(x => Date.now() - x < WINDOW).length >= 200) return send(res, 429, { error: 'slow_down' });
+  const inv = openInvite(tok);
+  if (!inv) {
+    tooMany('invbad:' + ip, 1e9, WINDOW);
+    if (tooMany('invbad:all', 199, WINDOW) && !getSetting('inv_alarm_' + new Date().toISOString().slice(0, 10))) {
+      setSetting('inv_alarm_' + new Date().toISOString().slice(0, 10), now());
+      notifyOwner('🔒 محاولات كتير بلينكات موردين غلط. اتقفلت ١٥ دقيقة، ولا حاجة اتأثرت.');
+    }
+    return send(res, 404, { error: 'invalid_link' });
+  }
+  if (m === 'GET') return send(res, 200, { ok: true, expires_at: inv.expires_at });
+  if (m !== 'POST') return send(res, 405, { error: 'method' });
+  let b;
+  try { const raw = await readBody(req, 16 * 1024); b = JSON.parse(raw.toString('utf8') || '{}'); } catch (e) { return send(res, e.code === 413 ? 413 : 400, { error: 'bad_request' }); }
+  if (!b || typeof b !== 'object' || Array.isArray(b)) return send(res, 400, { error: 'bad_request' });
+  const { out, bad } = cleanSupplier(b);
+  if (bad.length) return send(res, 400, { error: 'invalid_fields', fields: bad });
+  if (!out.bank_account && !out.alipay && !out.wechat) return send(res, 400, { error: 'invalid_fields', fields: ['bank_account'] });
+  // Use the link up once, in one step, so two quick submits cannot both get through
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const used = run("UPDATE supplier_invites SET status='used', used_at=?, used_ip=? WHERE id=? AND status='open' AND expires_at>=?", now(), ip, inv.id, now());
+    if (used.changes !== 1) { db.exec('ROLLBACK'); return send(res, 404, { error: 'invalid_link' }); }
+    const cols = Object.keys(SUP_FIELDS);
+    const info = run(`INSERT INTO suppliers(${cols.join(',')},platform,contact,status,source,invite_id,submitted_ip,created_at) VALUES(${cols.map(() => '?').join(',')},?,?,?,?,?,?,?)`,
+      ...cols.map(c => out[c]), '', out.phone, 'pending', 'invite', inv.id, ip, now());
+    run('UPDATE supplier_invites SET supplier_id=? WHERE id=?', Number(info.lastInsertRowid), inv.id);
+    run('UPDATE suppliers SET product_title=? WHERE id=?', inv.label || out.products.slice(0, 100), Number(info.lastInsertRowid));
+    db.exec('COMMIT');
+  } catch (e) { try { db.exec('ROLLBACK'); } catch { /* already closed */ } throw e; }
+  notifyOwner(`🏭 مورد جديد سجّل بياناته: ${out.name}${inv.label ? ' (' + inv.label + ')' : ''}. راجعها ووافق من «الموردين».`);
+  return send(res, 200, { ok: true });
 }
 
 // ---------- workflow ----------
@@ -598,7 +686,7 @@ const OWNER_ONLY = new Set(['qc_ok', 'rated']);
 // ---------- routes ----------
 async function api(req, res, url, user) {
   const p = url.pathname, m = req.method;
-  let r;
+  let r, mm;
 
   if (p === '/api/login' && m === 'POST') {
     const b = await json(req);
@@ -929,11 +1017,50 @@ async function api(req, res, url, user) {
     return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', item.id), user));
   }
 
+  // ---- supplier links (owner only) ----
+  if (p === '/api/supplier-invites' && m === 'GET' && role === 'owner') {
+    run("UPDATE supplier_invites SET status='expired' WHERE status='open' AND expires_at<?", now());
+    return send(res, 200, q("SELECT i.id,i.label,i.status,i.created_at,i.expires_at,i.used_at,i.supplier_id,s.name supplier_name FROM supplier_invites i LEFT JOIN suppliers s ON s.id=i.supplier_id WHERE i.status='open' OR i.created_at>=? ORDER BY i.id DESC LIMIT 50", new Date(Date.now() - 30 * 86400000).toISOString()));
+  }
+  if (p === '/api/supplier-invites' && m === 'POST' && role === 'owner') {
+    const b = await json(req);
+    run("UPDATE supplier_invites SET status='expired' WHERE status='open' AND expires_at<?", now());
+    if (q1("SELECT COUNT(*) n FROM supplier_invites WHERE status='open'").n >= MAX_OPEN_INVITES) return send(res, 409, { error: 'too_many_open' });
+    const t = inviteToken();
+    const label = String(b.label || '').replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 60);
+    run("INSERT INTO supplier_invites(token_hash,label,status,created_at,expires_at) VALUES(?,?,'open',?,?)", sha(t), label, now(), new Date(Date.now() + INVITE_DAYS * 86400000).toISOString());
+    const host = String(req.headers.host || '').replace(/[^A-Za-z0-9.\-:]/g, '');
+    return send(res, 200, { url: `https://${host}/s/${t}`, expires_days: INVITE_DAYS });
+  }
+  if ((mm = p.match(/^\/api\/supplier-invites\/(\d+)\/revoke$/)) && m === 'POST' && role === 'owner') {
+    run("UPDATE supplier_invites SET status='revoked' WHERE id=? AND status='open'", Number(mm[1]));
+    return send(res, 200, { ok: true });
+  }
+  if ((mm = p.match(/^\/api\/suppliers\/(\d+)\/(approve|reject)$/)) && m === 'POST' && role === 'owner') {
+    const s = q1("SELECT * FROM suppliers WHERE id=? AND status='pending'", Number(mm[1]));
+    if (!s) return send(res, 404, { error: 'not_found' });
+    if (mm[2] === 'approve') {
+      // He can set the product title (e.g. "فلاش لامب") shown next to the supplier's name
+      const b = await json(req);
+      const title = String(b.product_title || '').replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 100);
+      run("UPDATE suppliers SET status='active', approved_at=?, product_title=COALESCE(NULLIF(?,''),product_title) WHERE id=?", now(), title, s.id);
+    }
+    else { run('DELETE FROM suppliers WHERE id=?', s.id); run('UPDATE supplier_invites SET supplier_id=NULL WHERE supplier_id=?', s.id); }
+    return send(res, 200, { ok: true });
+  }
+
+  if ((mm = p.match(/^\/api\/suppliers\/(\d+)$/)) && m === 'PATCH' && role === 'owner') {
+    const b = await json(req);
+    const title = String(b.product_title || '').replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 100);
+    run('UPDATE suppliers SET product_title=? WHERE id=?', title, Number(mm[1]));
+    return send(res, 200, { ok: true });
+  }
   if (p === '/api/suppliers' && m === 'GET') {
-    const sups = q('SELECT * FROM suppliers ORDER BY id DESC');
+    const sups = q("SELECT * FROM suppliers WHERE COALESCE(status,'active')='active' OR ?='owner' ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, id DESC", role);
     return send(res, 200, sups.map(s => {
       const its = q('SELECT * FROM items WHERE supplier_id=?', s.id).filter(i => role === 'owner' || i.agent_id === user.id);
       if (!its.length && role !== 'owner') return null;
+      if (role !== 'owner') { delete s.submitted_ip; delete s.invite_id; }
       const rated = its.filter(i => i.rating);
       const score = rated.length ? rated.reduce((a, i) => a + ({ good: 10, ok: 6, bad: 2 }[i.rating] || 5), 0) / rated.length : null;
       const domesticDays = its.filter(i => i.domestic_at && i.warehouse_at).map(i => (Date.parse(i.warehouse_at) - Date.parse(i.domestic_at)) / 86400000);
@@ -1010,7 +1137,8 @@ async function api(req, res, url, user) {
     const unread = q1('SELECT COUNT(*) n, MAX(id) last FROM notifications WHERE user_id=? AND COALESCE(read,0)=0', user.id);
     const latest = unread.last ? q1('SELECT text,item_id FROM notifications WHERE id=?', unread.last) : null;
     const awaiting = role === 'owner' ? q1("SELECT COUNT(DISTINCT i.id) n FROM items i JOIN quotes x ON x.item_id=i.id AND x.status='offered' WHERE i.status='requested' AND NOT EXISTS (SELECT 1 FROM quotes y WHERE y.item_id=i.id AND y.status='approved')").n : 0;
-    return send(res, 200, { unread: unread.n, last_id: unread.last || 0, latest, awaiting });
+    const pending_suppliers = role === 'owner' ? q1("SELECT COUNT(*) n FROM suppliers WHERE status='pending'").n : 0;
+    return send(res, 200, { unread: unread.n, last_id: unread.last || 0, latest, awaiting, pending_suppliers });
   }
   if (p === '/api/notifications' && m === 'GET') return send(res, 200, q('SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 100', user.id));
   if (p === '/api/notifications/read' && m === 'POST') { run('UPDATE notifications SET read=1 WHERE user_id=?', user.id); return send(res, 200, {}); }
@@ -1086,6 +1214,8 @@ const server = http.createServer(async (req, res) => {
         let host = ''; try { host = new URL(req.headers.origin).host; } catch { /* bad origin */ }
         if (host !== req.headers.host) return send(res, 403, { error: 'bad_origin' });
       }
+      // The supplier form link: no login, no cookies, only this one link's data
+      if (url.pathname.startsWith('/api/invite/')) return await publicInvite(req, res, url);
       return await api(req, res, url, userFrom(req, res));
     }
     if (url.pathname.startsWith('/files/')) {
@@ -1095,6 +1225,10 @@ const server = http.createServer(async (req, res) => {
       if (!file) { res.writeHead(400); return res.end(); }
       if (!/\.pdf$/i.test(file)) res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox");
       return serveFile(res, file, 'private, max-age=31536000, immutable', req);
+    }
+    if (/^\/s\/[A-Za-z0-9_-]{43}$/.test(url.pathname)) { // supplier form page (the link itself is checked by the API)
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      return serveFile(res, path.join(PUBLIC_DIR, 'supplier.html'), 'no-store', req);
     }
     const rel = decodeURIComponent(url.pathname).replace(/^[/\\]+/, '') || 'index.html';
     const file = inside(PUBLIC_DIR, rel);
