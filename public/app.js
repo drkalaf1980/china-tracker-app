@@ -324,7 +324,7 @@ async function renderChat() {
   // Enter sends on a computer; on a phone Enter makes a new line and the Send button sends
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && matchMedia('(pointer:fine)').matches) { e.preventDefault(); sendText(); } });
   const composer = h('div', { class: 'composer' }, input, h('div', { class: 'row' },
-    h('button', { class: 'btn', 'aria-label': T.photo, onclick: () => pickFile('image/*', async (fs) => { await uploadMany(fs, (file) => api('/api/messages', { method: 'POST', body: { file, body: '', agent_id: ag } })); await poll(); }, true) }, '📷'),
+    h('button', { class: 'btn', 'aria-label': T.photo, onclick: () => pickFile('image/*', async (fs) => { fs = await editImages(fs); if (!fs) return; await uploadMany(fs, (file) => api('/api/messages', { method: 'POST', body: { file, body: '', agent_id: ag } })); await poll(); }, true) }, '📷'),
     ...voiceButton(async (blob) => { await uploadMany([blob], (file) => api('/api/messages', { method: 'POST', body: { file, body: '', agent_id: ag } })); await poll(); }),
     ME.role === 'owner' ? h('button', { class: 'btn', onclick: () => newItemDialog(ag) }, '+ ' + T.newItem) : null,
     h('span', { class: 'grow' }), h('button', { class: 'btn primary', style: 'min-width:96px', onclick: sendText }, T.send)));
@@ -376,6 +376,127 @@ async function renderChat() {
   POLL = setInterval(async () => { if (busy || document.hidden) return; busy = true; try { await poll(); if (++tick % 4 === 0) { await showPresence(); await showBal(); } } catch { /* offline */ } finally { busy = false; } }, 4000);
 }
 
+// ---------- photo editor (before sending): draw, arrows, boxes, text, crop ----------
+// Works on the phone with a finger. Each photo opens in turn; ✓ sends the edited copy.
+async function editImages(files) {
+  const out = [];
+  for (let i = 0; i < files.length; i++) {
+    const r = await editImage(files[i], files.length > 1 ? fmt(i + 1) + '/' + fmt(files.length) : '');
+    if (r === null) return null; // cancelled: send nothing
+    out.push(r);
+  }
+  return out;
+}
+function editImage(file, counter) {
+  return new Promise(async (done) => {
+    if (!/^image\//.test(file.type || '')) return done(file);
+    const url = URL.createObjectURL(file);
+    let img;
+    try { img = await new Promise((ok, bad) => { const i = new Image(); i.onload = () => ok(i); i.onerror = bad; i.src = url; }); }
+    catch { URL.revokeObjectURL(url); return done(file); } // a format the browser can't show (e.g. HEIC): send as is
+    const s = Math.min(1, 1920 / Math.max(img.naturalWidth, img.naturalHeight));
+    const W = Math.round(img.naturalWidth * s), H = Math.round(img.naturalHeight * s);
+    const LW = Math.max(3, Math.round(Math.max(W, H) / 140));
+    const ops = []; // in image pixels; undo pops the last one
+    let tool = 'pen', color = '#E53935', cur = null, cropSel = null;
+    const crop = () => { for (let k = ops.length - 1; k >= 0; k--) if (ops[k].t === 'crop') return ops[k].r; return { x: 0, y: 0, w: W, h: H }; };
+    const cv = h('canvas', { class: 'ed-canvas' });
+    const ctx = cv.getContext('2d');
+    const arrow = (a, b, w) => {
+      const ang = Math.atan2(b.y - a.y, b.x - a.x), hl = w * 4.5;
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(b.x, b.y);
+      ctx.lineTo(b.x - hl * Math.cos(ang - 0.45), b.y - hl * Math.sin(ang - 0.45));
+      ctx.lineTo(b.x - hl * Math.cos(ang + 0.45), b.y - hl * Math.sin(ang + 0.45)); ctx.closePath(); ctx.fill();
+    };
+    const drawOp = (o) => {
+      ctx.strokeStyle = ctx.fillStyle = o.c; ctx.lineWidth = LW; ctx.lineCap = ctx.lineJoin = 'round';
+      if (o.t === 'pen') { ctx.beginPath(); o.p.forEach((q, k) => k ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y)); if (o.p.length === 1) ctx.lineTo(o.p[0].x + 0.1, o.p[0].y); ctx.stroke(); }
+      if (o.t === 'arrow') arrow(o.a, o.b, LW);
+      if (o.t === 'box') ctx.strokeRect(Math.min(o.a.x, o.b.x), Math.min(o.a.y, o.b.y), Math.abs(o.b.x - o.a.x), Math.abs(o.b.y - o.a.y));
+      if (o.t === 'text') {
+        const fs = Math.round(Math.max(W, H) / 22);
+        ctx.font = `bold ${fs}px sans-serif`; ctx.textBaseline = 'top'; ctx.lineWidth = Math.max(2, fs / 7);
+        ctx.strokeStyle = o.c === '#FFFFFF' || o.c === '#FDD835' ? '#000' : '#fff';
+        o.s.split('\n').forEach((line, k) => { ctx.strokeText(line, o.a.x, o.a.y + k * fs * 1.2); ctx.fillText(line, o.a.x, o.a.y + k * fs * 1.2); });
+      }
+    };
+    const paint = () => {
+      const c = tool === 'crop' ? { x: 0, y: 0, w: W, h: H } : crop();
+      if (cv.width !== c.w || cv.height !== c.h) { cv.width = c.w; cv.height = c.h; }
+      ctx.setTransform(1, 0, 0, 1, -c.x, -c.y);
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H); ctx.drawImage(img, 0, 0, W, H);
+      for (const o of ops) if (o.t !== 'crop') drawOp(o);
+      if (cur) drawOp(cur);
+      if (tool === 'crop') {
+        const r = cropSel || crop();
+        ctx.fillStyle = 'rgba(0,0,0,.55)';
+        ctx.fillRect(0, 0, W, r.y); ctx.fillRect(0, r.y + r.h, W, H - r.y - r.h); ctx.fillRect(0, r.y, r.x, r.h); ctx.fillRect(r.x + r.w, r.y, W - r.x - r.w, r.h);
+        ctx.strokeStyle = '#fff'; ctx.lineWidth = LW / 1.5; ctx.setLineDash([LW * 3, LW * 2]); ctx.strokeRect(r.x, r.y, r.w, r.h); ctx.setLineDash([]);
+      }
+    };
+    const pt = (e) => { const b = cv.getBoundingClientRect(), c = tool === 'crop' ? { x: 0, y: 0, w: W, h: H } : crop(); return { x: Math.max(0, Math.min(W, c.x + (e.clientX - b.left) / b.width * c.w)), y: Math.max(0, Math.min(H, c.y + (e.clientY - b.top) / b.height * c.h)) }; };
+    cv.addEventListener('pointerdown', (e) => {
+      e.preventDefault(); cv.setPointerCapture(e.pointerId);
+      const p = pt(e);
+      if (tool === 'text') return askText(p);
+      if (tool === 'crop') { cur = null; cropSel = { x: p.x, y: p.y, w: 0, h: 0, a: p }; return paint(); }
+      cur = tool === 'pen' ? { t: 'pen', c: color, p: [p] } : { t: tool, c: color, a: p, b: p };
+      paint();
+    });
+    cv.addEventListener('pointermove', (e) => {
+      if (tool === 'crop' && cropSel && cropSel.a) { const p = pt(e), a = cropSel.a; cropSel = { a, x: Math.min(a.x, p.x), y: Math.min(a.y, p.y), w: Math.abs(p.x - a.x), h: Math.abs(p.y - a.y) }; return paint(); }
+      if (!cur) return;
+      const p = pt(e);
+      if (cur.t === 'pen') cur.p.push(p); else cur.b = p;
+      paint();
+    });
+    const up = () => {
+      if (tool === 'crop' && cropSel) { cropSel.a = null; return; }
+      if (cur) { ops.push(cur); cur = null; paint(); }
+    };
+    cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
+    const askText = (p) => {
+      const box = h('textarea', { rows: 2, dir: 'auto', class: 'msgbox', style: 'width:100%' });
+      const md = modal(h('b', {}, T.edText), box, h('div', { class: 'row' },
+        h('button', { class: 'btn primary', onclick: () => { if (box.value.trim()) { ops.push({ t: 'text', c: color, a: p, s: box.value.trim() }); paint(); } md.remove(); } }, T.save),
+        h('button', { class: 'btn', onclick: () => md.remove() }, T.cancel)));
+      md.style.zIndex = 30; setTimeout(() => box.focus(), 50);
+    };
+    const toolBtns = {};
+    const cropBar = h('div', { class: 'ed-row', style: 'display:none' },
+      h('button', { class: 'btn primary', onclick: () => { if (cropSel && cropSel.w > 20 && cropSel.h > 20) ops.push({ t: 'crop', r: { x: Math.round(cropSel.x), y: Math.round(cropSel.y), w: Math.round(cropSel.w), h: Math.round(cropSel.h) } }); setTool('pen'); } }, '✓ ' + T.edCropOk),
+      h('button', { class: 'btn', onclick: () => setTool('pen') }, T.cancel));
+    const setTool = (t) => {
+      tool = t; cropSel = null; cur = null;
+      for (const [k, b] of Object.entries(toolBtns)) b.classList.toggle('on', k === t);
+      cropBar.style.display = t === 'crop' ? '' : 'none';
+      paint();
+    };
+    const tb = (t, icon, label) => (toolBtns[t] = h('button', { class: 'ed-tool', 'aria-label': label, title: label, onclick: () => setTool(t) }, icon, h('small', {}, label)));
+    const colors = ['#E53935', '#FDD835', '#43A047', '#1E88E5', '#FFFFFF', '#000000'];
+    const sw = colors.map(c => h('button', { class: 'ed-color' + (c === color ? ' on' : ''), style: 'background:' + c, 'aria-label': c, onclick: (e) => { color = c; sw.forEach(x => x.classList.remove('on')); e.currentTarget.classList.add('on'); } }));
+    const close = (val) => { URL.revokeObjectURL(url); wrap.remove(); done(val); };
+    const finish = () => {
+      if (!ops.length) return close(file); // nothing changed: send the original
+      tool = 'done'; paint();
+      cv.toBlob((b) => close(b || file), 'image/jpeg', 0.88);
+    };
+    const wrap = h('div', { class: 'ed-wrap' },
+      h('div', { class: 'ed-row between' },
+        h('button', { class: 'btn', onclick: () => close(null) }, '✕ ' + T.cancel),
+        h('b', { style: 'color:#fff' }, counter || ''),
+        h('button', { class: 'btn', onclick: () => { ops.pop(); paint(); } }, '↩️ ' + T.edUndo),
+        h('button', { class: 'btn primary', onclick: finish }, '✓ ' + T.send)),
+      h('div', { class: 'ed-stage' }, cv),
+      cropBar,
+      h('div', { class: 'ed-row' }, ...sw),
+      h('div', { class: 'ed-row' }, tb('pen', '✏️', T.edPen), tb('arrow', '➡️', T.edArrow), tb('box', '⬜', T.edBox), tb('text', '🔤', T.edText), tb('crop', '✂️', T.edCrop)));
+    document.body.append(wrap);
+    setTool('pen');
+  });
+}
+
 // WhatsApp-style ticks on my own messages: ✓ sent, ✓✓ gray delivered, ✓✓ blue seen
 function ticks(m) {
   const st = m.read_at ? 'read' : m.delivered_at ? 'delivered' : 'sent';
@@ -399,7 +520,7 @@ function newItemDialog(ag) {
   const title = h('input', { id: 'ni-title' }), qty = h('input', { id: 'ni-qty', type: 'number', min: '1', value: '1' }), link = h('input', { id: 'ni-link', type: 'url' });
   const prev = h('div', { class: 'thumb' }, T.photo);
   const m = modal(h('h2', { style: 'margin:0;font-size:17px' }, T.newItemTitle),
-    h('button', { class: 'btn', onclick: () => pickFile('image/*', async (f) => { [file] = await uploadMany([f], () => {}); if (file) prev.replaceChildren(h('img', { loading: 'lazy', decoding: 'async', src: fileUrl(file), class: 'thumb', alt: '' })); }) }, '📷 ' + T.photo), prev,
+    h('button', { class: 'btn', onclick: () => pickFile('image/*', async (f) => { const ed = await editImages([f]); if (!ed) return; [file] = await uploadMany(ed, () => {}); if (file) prev.replaceChildren(h('img', { loading: 'lazy', decoding: 'async', src: fileUrl(file), class: 'thumb', alt: '' })); }) }, '📷 ' + T.photo), prev,
     h('label', { for: 'ni-title' }, T.title, title), h('label', { for: 'ni-qty' }, T.qty, qty), h('label', { for: 'ni-link' }, T.link, link), pick,
     h('div', { class: 'row' }, h('button', { class: 'btn primary grow', onclick: async () => {
       if (!title.value.trim() && !file) return;
