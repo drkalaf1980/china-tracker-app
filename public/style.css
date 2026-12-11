@@ -76,3 +76,16 @@ nav.tabs a{position:relative}.tbadge{display:none;position:absolute;top:-4px;lef
 .needbar{width:100%;text-align:start;font-weight:700;font-size:16px;cursor:pointer;font-family:inherit}
 .toast{position:fixed;left:12px;right:12px;top:calc(env(safe-area-inset-top) + 10px);z-index:70;background:#E07A10;color:#fff;border-radius:12px;padding:12px 14px;font-weight:600;text-decoration:none;box-shadow:0 6px 20px rgba(0,0,0,.25);white-space:pre-wrap;max-height:40vh;overflow:hidden}
 .unread{font-weight:700;color:#1B2426}
+.msg .ticks{font-size:12px;margin-inline-start:6px;letter-spacing:-3px;color:#8a8f98;font-weight:700}
+.msg .ticks.read{color:#34B7F1}
+.msg .editmsg{background:none;border:0;padding:0 4px;margin-inline-start:6px;font-size:12px;cursor:pointer;opacity:.6}
+.ed-wrap{position:fixed;inset:0;background:#111;z-index:20;display:flex;flex-direction:column;gap:8px;padding:10px;box-sizing:border-box}
+.ed-row{display:flex;gap:8px;justify-content:center;align-items:center;flex-wrap:wrap}
+.ed-row.between{justify-content:space-between}
+.ed-stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}
+.ed-canvas{max-width:100%;max-height:100%;touch-action:none;background:#222}
+.ed-tool{background:#2a2a2a;color:#fff;border:2px solid transparent;border-radius:12px;padding:6px 10px;font-size:22px;display:flex;flex-direction:column;align-items:center;min-width:56px}
+.ed-tool small{font-size:11px;margin-top:2px}
+.ed-tool.on{border-color:#34B7F1;background:#0F3B40}
+.ed-color{width:32px;height:32px;border-radius:50%;border:3px solid #555;padding:0}
+.ed-color.on{border-color:#fff;transform:scale(1.15)}
