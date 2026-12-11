@@ -315,6 +315,7 @@ async function renderChat() {
   const list = h('div', { class: 'chat' });
   const shown = new Map();
   LAST_MSG = 0;
+  let SINCE = '';
   // Big, full-width box that grows with the text (up to about 6 lines)
   const input = h('textarea', { placeholder: ME.ai ? T.typeMsgAi : T.typeMsg, 'aria-label': T.typeMsg, rows: 2, dir: 'auto', class: 'msgbox' });
   const grow = () => { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 170) + 'px'; };
@@ -345,10 +346,12 @@ async function renderChat() {
   let tick = 0;
   async function poll() {
     // Re-read the last few messages too, so translations that arrive later replace the original text
-    const msgs = await api('/api/messages?after=' + Math.max(0, LAST_MSG - 15) + (ag ? '&agent=' + ag : ''));
+    const seen = document.visibilityState === 'visible' ? '&seen=1' : '';
+    const msgs = await api('/api/messages?after=' + LAST_MSG + '&since=' + encodeURIComponent(SINCE || '9') + seen + (ag ? '&agent=' + ag : ''));
     let added = false;
     for (const m of msgs) {
-      const sig = m.id + '|' + msgText(m);
+      if (m.updated_at && (!SINCE || m.updated_at > SINCE)) SINCE = m.updated_at;
+      const sig = [m.id, msgText(m), m.delivered_at, m.read_at, m.edited_at].join('|');
       const old = shown.get(m.id);
       if (old && old.sig === sig) continue;
       if (!old) added = true;
@@ -360,7 +363,9 @@ async function renderChat() {
         msgText(m) ? h('div', {}, msgText(m)) : null,
         m.by_role !== 'system' && m.by_role !== ME.role && msgText(m) !== m.body && m.body ? h('div', { class: 'muted', style: 'margin-top:4px' }, m.body) : null,
         m.item_id ? h('a', { href: '#/items/' + m.item_id }, '#' + m.item_id + ' ›') : null,
-        h('div', { class: 'meta' }, who + ' · ' + when(m.created_at))));
+        h('div', { class: 'meta' }, who + ' · ' + when(m.created_at) + (m.edited_at ? ' · ' + T.edited : ''),
+          cls === 'me' ? ticks(m) : null,
+          cls === 'me' && m.kind === 'text' && m.body ? h('button', { class: 'editmsg', 'aria-label': T.editMsg, onclick: () => editMsgDialog(m, poll) }, '✏️') : null)));
       if (old) old.el.replaceWith(el); else list.append(el);
       shown.set(m.id, { el, sig });
     }
@@ -369,6 +374,23 @@ async function renderChat() {
   await poll();
   let busy = false; // skip a round while the last one is still loading, or while the app is in the background
   POLL = setInterval(async () => { if (busy || document.hidden) return; busy = true; try { await poll(); if (++tick % 4 === 0) { await showPresence(); await showBal(); } } catch { /* offline */ } finally { busy = false; } }, 4000);
+}
+
+// WhatsApp-style ticks on my own messages: ✓ sent, ✓✓ gray delivered, ✓✓ blue seen
+function ticks(m) {
+  const st = m.read_at ? 'read' : m.delivered_at ? 'delivered' : 'sent';
+  return h('span', { class: 'ticks ' + st, title: T['tick_' + st] + (m.read_at ? ' ' + when(m.read_at) : '') }, st === 'sent' ? '✓' : '✓✓');
+}
+function editMsgDialog(m, after) {
+  const box = h('textarea', { class: 'msgbox', rows: 4, dir: 'auto', style: 'width:100%' });
+  box.value = m.body;
+  const md = modal(h('b', {}, T.editMsg), box, h('div', { class: 'row', style: 'margin-top:10px' },
+    h('button', { class: 'btn primary', onclick: async () => {
+      if (!box.value.trim()) return;
+      try { await api('/api/messages/' + m.id, { method: 'PATCH', body: { body: box.value } }); md.remove(); await after(); } catch { alertBox(T.editFail); }
+    } }, T.save),
+    h('button', { class: 'btn', onclick: () => md.remove() }, T.cancel)));
+  setTimeout(() => box.focus(), 50);
 }
 
 function newItemDialog(ag) {

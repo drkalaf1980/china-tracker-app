@@ -52,7 +52,7 @@ if (/role TEXT UNIQUE/.test((q1sql("SELECT sql FROM sqlite_master WHERE name='us
     DROP TABLE users; ALTER TABLE users_v2 RENAME TO users; COMMIT;`);
 }
 // Columns added after the first release
-for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTEGER'], ['ledger', 'agent_id INTEGER'], ['quotes', 'agent_id INTEGER'], ['notifications', 'user_id INTEGER'], ['users', 'last_seen TEXT'], ['users', 'pin_weak INTEGER'], ['users', 'lang TEXT'], ['ledger', 'pay_kind TEXT'], ['ledger', 'status TEXT'], ['ledger', 'confirmed_at TEXT'], ['items', 'pay_due TEXT'], ['messages', 'body_zh TEXT'], ['quotes', 'specs_zh TEXT'], ['items', 'spec_request_zh TEXT'], ['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT'], ...['contact_name', 'phone', 'wechat', 'email', 'address', 'bank_name', 'bank_account', 'account_name', 'alipay', 'products', 'notes', 'status', 'source', 'submitted_ip', 'approved_at'].map(c => ['suppliers', c + ' TEXT']), ['suppliers', 'invite_id INTEGER'], ['suppliers', 'product_title TEXT']]) {
+for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTEGER'], ['ledger', 'agent_id INTEGER'], ['quotes', 'agent_id INTEGER'], ['notifications', 'user_id INTEGER'], ['users', 'last_seen TEXT'], ['users', 'pin_weak INTEGER'], ['users', 'lang TEXT'], ['ledger', 'pay_kind TEXT'], ['ledger', 'status TEXT'], ['ledger', 'confirmed_at TEXT'], ['items', 'pay_due TEXT'], ['messages', 'body_zh TEXT'], ['quotes', 'specs_zh TEXT'], ['items', 'spec_request_zh TEXT'], ['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT'], ...['contact_name', 'phone', 'wechat', 'email', 'address', 'bank_name', 'bank_account', 'account_name', 'alipay', 'products', 'notes', 'status', 'source', 'submitted_ip', 'approved_at'].map(c => ['suppliers', c + ' TEXT']), ['suppliers', 'invite_id INTEGER'], ['suppliers', 'product_title TEXT'], ...['delivered_at', 'read_at', 'edited_at', 'updated_at', 'body_orig'].map(c => ['messages', c + ' TEXT'])]) {
   try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${c}`); } catch { /* already there */ }
 }
 const now = () => new Date().toISOString();
@@ -206,6 +206,7 @@ function userFrom(req, res) {
   if (!u.pending && (!u.last_seen || Date.now() - Date.parse(u.last_seen) > 20000)) {
     run('UPDATE users SET last_seen=? WHERE id=?', now(), u.id);
     run('UPDATE devices SET last_seen=?, last_ip=? WHERE id=?', now(), clientIp(req), s.device_id);
+    markDelivered(u);
   }
   delete u.last_seen;
   return u;
@@ -567,6 +568,18 @@ setInterval(() => {
 }, 60 * 1000).unref();
 
 // ---------- AI hooks (run in the background; the app works without them) ----------
+// Read receipts like WhatsApp: delivered once the other side's app is open, read once they look at the chat
+const otherSide = (u) => u.role === 'owner' ? "by_role='agent'" : "by_role='owner' AND agent_id=" + Number(u.id);
+function markDelivered(u) {
+  if (!['owner', 'agent'].includes(u.role)) return;
+  const t = now();
+  run(`UPDATE messages SET delivered_at=?, updated_at=? WHERE delivered_at IS NULL AND ${otherSide(u)}`, t, t);
+}
+function markRead(u, agentId) {
+  if (!['owner', 'agent'].includes(u.role)) return;
+  const t = now();
+  run(`UPDATE messages SET read_at=?, delivered_at=COALESCE(delivered_at,?), updated_at=? WHERE read_at IS NULL AND agent_id=? AND ${otherSide(u)}`, t, t, t, agentId);
+}
 const AI_PREFIX = /^\s*@(ai|مساعد|المساعد)(?=[\s:,،]|$)[:,،]?\s*/i;
 function bg(label, fn) { if (!ai.enabled) return; fn().catch(e => console.error('[ai]', label, e.message)); }
 // Translation runs with or without the AI key (free service when there is no key)
@@ -583,10 +596,15 @@ function aiOnMessage(msgId, role, text, agentId = null, user = null) {
     });
   }
   // Dr. Mahmoud's Arabic goes to the agent in their language; the agent's Chinese or English comes to him in Arabic
+  translateMsg(msgId, role, text, agentId);
+}
+function translateMsg(msgId, role, text, agentId) {
   const want = role === 'owner' ? [langOf(agentId)] : ['arabic'];
   tr('message', async () => {
     const t = await ai.translate(text, want);
-    if (t) run('UPDATE messages SET body_ar=COALESCE(?,body_ar), body_en=COALESCE(?,body_en), body_zh=COALESCE(?,body_zh) WHERE id=?', t.arabic || null, t.english || null, t.chinese || null, msgId);
+    const cur = q1('SELECT body FROM messages WHERE id=?', msgId);
+    if (!cur || cur.body !== text) return; // edited again meanwhile
+    if (t) run('UPDATE messages SET body_ar=COALESCE(?,body_ar), body_en=COALESCE(?,body_en), body_zh=COALESCE(?,body_zh), updated_at=? WHERE id=?', t.arabic || null, t.english || null, t.chinese || null, now(), msgId);
   });
 }
 
@@ -821,7 +839,24 @@ async function api(req, res, url, user) {
   const convo = (asked) => role === 'agent' ? user.id : (agentById(Number(asked)) ? Number(asked) : (activeAgents()[0] || agentList()[0] || {}).id);
   if (p === '/api/messages' && m === 'GET') {
     const after = Number(url.searchParams.get('after') || 0);
-    return send(res, 200, q('SELECT * FROM messages WHERE id>? AND agent_id=? ORDER BY id DESC LIMIT 200', after, convo(url.searchParams.get('agent'))).reverse());
+    const since = String(url.searchParams.get('since') || '9');
+    const here = convo(url.searchParams.get('agent'));
+    markDelivered(user);
+    if (url.searchParams.get('seen') === '1') markRead(user, here);
+    // New messages, plus older ones that changed since the last look (ticks, edits, translations)
+    return send(res, 200, q('SELECT * FROM messages WHERE agent_id=? AND (id>? OR updated_at>=?) ORDER BY id DESC LIMIT 200', here, after, since).reverse());
+  }
+  if ((r = /^\/api\/messages\/(\d+)$/.exec(p)) && m === 'PATCH') {
+    // Only the sender can fix their own text message; the first version is kept
+    const msg = q1('SELECT * FROM messages WHERE id=?', Number(r[1]));
+    if (!msg || msg.by_role !== role || (role === 'agent' && msg.agent_id !== user.id) || msg.kind !== 'text') return send(res, 403, { error: 'not_yours' });
+    const b = await json(req);
+    const body = String(b.body || '').trim().slice(0, 4000);
+    if (!body) return send(res, 400, { error: 'empty' });
+    if (body === msg.body) return send(res, 200, { ok: true });
+    run('UPDATE messages SET body_orig=COALESCE(body_orig,body), body=?, body_ar=NULL, body_en=NULL, body_zh=NULL, edited_at=?, updated_at=? WHERE id=?', body, now(), now(), msg.id);
+    translateMsg(msg.id, role, body, msg.agent_id);
+    return send(res, 200, { ok: true });
   }
   if (p === '/api/messages' && m === 'POST') {
     const b = await json(req);

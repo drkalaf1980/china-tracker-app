@@ -76,3 +76,6 @@ nav.tabs a{position:relative}.tbadge{display:none;position:absolute;top:-4px;lef
 .needbar{width:100%;text-align:start;font-weight:700;font-size:16px;cursor:pointer;font-family:inherit}
 .toast{position:fixed;left:12px;right:12px;top:calc(env(safe-area-inset-top) + 10px);z-index:70;background:#E07A10;color:#fff;border-radius:12px;padding:12px 14px;font-weight:600;text-decoration:none;box-shadow:0 6px 20px rgba(0,0,0,.25);white-space:pre-wrap;max-height:40vh;overflow:hidden}
 .unread{font-weight:700;color:#1B2426}
+.msg .ticks{font-size:12px;margin-inline-start:6px;letter-spacing:-3px;color:#8a8f98;font-weight:700}
+.msg .ticks.read{color:#34B7F1}
+.msg .editmsg{background:none;border:0;padding:0 4px;margin-inline-start:6px;font-size:12px;cursor:pointer;opacity:.6}
