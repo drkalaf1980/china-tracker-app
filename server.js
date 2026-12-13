@@ -6,6 +6,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const ai = require('./ai');
+const webpush = require('./push');
 
 const PORT = Number(process.env.PORT || 8080);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -26,6 +27,7 @@ CREATE TABLE IF NOT EXISTS devices(id INTEGER PRIMARY KEY, user_id INTEGER, dev_
 CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id INTEGER, device_id INTEGER, created_at TEXT, expires_at TEXT);
 CREATE TABLE IF NOT EXISTS item_agents(item_id INTEGER, agent_id INTEGER, created_at TEXT, PRIMARY KEY(item_id, agent_id));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS push_subs(id INTEGER PRIMARY KEY, user_id INTEGER, endpoint TEXT UNIQUE, p256dh TEXT, auth TEXT, ua TEXT, created_at TEXT, last_ok TEXT, fails INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS suppliers(id INTEGER PRIMARY KEY, name TEXT, platform TEXT, link TEXT, contact TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS items(
   id INTEGER PRIMARY KEY, title TEXT, qty INTEGER DEFAULT 1, image TEXT, link TEXT,
@@ -449,7 +451,38 @@ function sysMsg(body, item_id = null, body_ar = null, agent_id = null, body_zh =
 function notify(userId, text, item_id = null) {
   if (!userId) return;
   const u = q1('SELECT role FROM users WHERE id=?', userId);
-  run('INSERT INTO notifications(role,user_id,item_id,text,created_at) VALUES(?,?,?,?,?)', u ? u.role : 'agent', userId, item_id, text, now());
+  const n = run('INSERT INTO notifications(role,user_id,item_id,text,created_at) VALUES(?,?,?,?,?)', u ? u.role : 'agent', userId, item_id, text, now());
+  pushTo(userId, { body: text, url: item_id ? '#/items/' + item_id : '', tag: 'ct-n' + n.lastInsertRowid });
+}
+
+// ---------- real phone notifications (Web Push), also when the app is closed ----------
+let VAPID = null;
+const vapid = () => VAPID || (VAPID = webpush.vapidKeys(getSetting, setSetting));
+const pushSubject = () => 'mailto:admin@' + (process.env.PUSH_DOMAIN || (() => { try { return fs.readFileSync('/etc/china-tracker.domain', 'utf8').trim(); } catch { return 'localhost'; } })());
+function pushTo(userId, data) {
+  const subs = q('SELECT * FROM push_subs WHERE user_id=?', userId);
+  if (!subs.length) return Promise.resolve([]);
+  const u = q1('SELECT role,lang FROM users WHERE id=?', userId) || {};
+  const title = u.role === 'owner' ? 'متابعة الشحن' : (u.lang === 'en' ? 'China Tracker' : '采购跟踪');
+  return Promise.all(subs.map(s => webpush.sendOne(s, { title, ...data }, vapid(), pushSubject()).then(st => {
+    if (st === 404 || st === 410) run('DELETE FROM push_subs WHERE id=?', s.id); // the phone unsubscribed
+    else if (st >= 200 && st < 300) run('UPDATE push_subs SET last_ok=?, fails=0 WHERE id=?', now(), s.id);
+    else { run('UPDATE push_subs SET fails=COALESCE(fails,0)+1 WHERE id=?', s.id); console.error('[push]', st, s.endpoint.slice(0, 60)); }
+    return st;
+  }).catch(e => { console.error('[push]', e.message); return 0; })));
+}
+// A new chat message: push to the other side, unless they are looking at the app right now
+// VISIBLE is set only by /api/ping, which the app sends every 30 s while it is on screen (and with ?hidden=1 when it goes to the background)
+const VISIBLE = new Map();
+const activeNow = (id) => Date.now() - (VISIBLE.get(id) || 0) < 35000;
+function pushChat(fromUser, toId, msg) {
+  if (!toId || activeNow(toId)) return;
+  const to = q1('SELECT role,lang FROM users WHERE id=?', toId) || {};
+  const zh = to.role === 'agent' && to.lang !== 'en';
+  const what = msg.kind === 'voice' ? (to.role === 'owner' ? '🎤 رسالة صوتية' : zh ? '🎤 语音消息' : '🎤 Voice message')
+    : msg.kind === 'image' ? (to.role === 'owner' ? '📷 صورة' : zh ? '📷 图片' : '📷 Photo')
+    : to.role === 'owner' ? String(msg.body || '').slice(0, 140) : (zh ? '新消息' : 'New message') + (/[\u0600-\u06ff]/.test(msg.body || '') ? '' : ': ' + String(msg.body || '').slice(0, 140));
+  pushTo(toId, { body: '💬 ' + (fromUser.role === 'owner' ? (to.role === 'agent' ? 'Dr. Mahmoud' : '') : fromUser.name) + ': ' + what, url: msg.item_id ? '#/items/' + msg.item_id : '#/chat', tag: 'ct-chat' + (fromUser.id) });
 }
 const notifyOwner = (text, item_id = null) => notify(OWNER_ID(), text, item_id);
 
@@ -816,7 +849,7 @@ async function api(req, res, url, user) {
     }
     return send(res, 200, { agents: agentList().map(x => ({ ...x, commission: commissionFor(x.id) })) });
   }
-  if (p === '/api/ping') return send(res, 200, { ok: true });
+  if (p === '/api/ping') { if (url.searchParams.get('hidden')) VISIBLE.delete(user.id); else VISIBLE.set(user.id, Date.now()); return send(res, 200, { ok: true }); }
   if (p === '/api/presence' && m === 'GET') {
     const rows = role === 'owner' ? agentList().map(a => ({ id: a.id, last_seen: a.last_seen })) : q("SELECT id,last_seen FROM users WHERE role='owner'");
     return send(res, 200, { now: now(), people: rows });
@@ -882,6 +915,8 @@ async function api(req, res, url, user) {
     if (itemId) { const it = q1('SELECT * FROM items WHERE id=?', itemId); if (!it || !canSee(user, it)) itemId = null; }
     const mi = run('INSERT INTO messages(by_role,kind,body,file,item_id,agent_id,created_at) VALUES(?,?,?,?,?,?,?)', role, b.file ? (/\.(weba|ogg|m4a)$/.test(b.file) ? 'voice' : 'image') : 'text', b.body || '', b.file || null, itemId, here, now());
     if (b.body) aiOnMessage(Number(mi.lastInsertRowid), role, String(b.body), here, user);
+    const sent = q1('SELECT kind,body,item_id FROM messages WHERE id=?', Number(mi.lastInsertRowid));
+    pushChat(user, role === 'agent' ? OWNER_ID() : here, sent);
     return send(res, 200, { ok: true, item_id: itemId });
   }
 
@@ -1183,6 +1218,19 @@ async function api(req, res, url, user) {
     const awaiting = role === 'owner' ? q1("SELECT COUNT(DISTINCT i.id) n FROM items i JOIN quotes x ON x.item_id=i.id AND x.status='offered' WHERE i.status='requested' AND NOT EXISTS (SELECT 1 FROM quotes y WHERE y.item_id=i.id AND y.status='approved')").n : 0;
     const pending_suppliers = role === 'owner' ? q1("SELECT COUNT(*) n FROM suppliers WHERE status='pending'").n : 0;
     return send(res, 200, { unread: unread.n, last_id: unread.last || 0, latest, awaiting, pending_suppliers });
+  }
+  if (p === '/api/push/key' && m === 'GET') return send(res, 200, { key: vapid().publicKey });
+  if (p === '/api/push/subscribe' && m === 'POST') {
+    const b = await json(req);
+    const ep = String(b.endpoint || ''), k = b.keys || {};
+    if (!/^https:\/\//.test(ep) || ep.length > 1000 || typeof k.p256dh !== 'string' || typeof k.auth !== 'string' || k.p256dh.length > 200 || k.auth.length > 100) return send(res, 400, { error: 'bad_subscription' });
+    run('INSERT INTO push_subs(user_id,endpoint,p256dh,auth,ua,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET user_id=excluded.user_id, p256dh=excluded.p256dh, auth=excluded.auth, ua=excluded.ua, fails=0',
+      user.id, ep, k.p256dh, k.auth, String(req.headers['user-agent'] || '').slice(0, 200), now());
+    return send(res, 200, { ok: true });
+  }
+  if (p === '/api/push/test' && m === 'POST') {
+    const st = await pushTo(user.id, { body: user.role === 'owner' ? '✅ الإشعارات شغالة' : (user.lang === 'en' ? '✅ Notifications work' : '✅ 通知正常'), url: '', tag: 'ct-test' });
+    return send(res, 200, { sent: st.filter(x => x >= 200 && x < 300).length, total: st.length, statuses: st });
   }
   if (p === '/api/notifications' && m === 'GET') return send(res, 200, q('SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 100', user.id));
   if (p === '/api/notifications/read' && m === 'POST') { run('UPDATE notifications SET read=1 WHERE user_id=?', user.id); return send(res, 200, {}); }
