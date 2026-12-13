@@ -89,3 +89,13 @@ nav.tabs a{position:relative}.tbadge{display:none;position:absolute;top:-4px;lef
 .ed-tool.on{border-color:#34B7F1;background:#0F3B40}
 .ed-color{width:32px;height:32px;border-radius:50%;border:3px solid #555;padding:0}
 .ed-color.on{border-color:#fff;transform:scale(1.15)}
+/* search inside the chats */
+.modal.top{align-items:flex-start}
+.searchbox{width:100%;font-size:17px;min-height:46px}
+.sresults{display:flex;flex-direction:column;gap:8px;max-height:65vh;overflow-y:auto;margin-top:6px}
+.sres{text-align:start;background:#fff;border:1px solid var(--line);border-radius:12px;padding:8px 10px;cursor:pointer;font:inherit;color:inherit;white-space:pre-wrap;word-wrap:break-word}
+.sres .meta{font-size:11px;color:var(--muted);margin-bottom:3px}
+mark{background:#FFE066;color:inherit;border-radius:3px;padding:0 1px}
+.msg.hit{outline:3px solid #F2B705;outline-offset:2px;transition:outline-color .6s}
+.older{align-self:center;margin:0 auto 6px;display:block}
+.modal.top .sheet{border-radius:0 0 16px 16px}

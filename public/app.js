@@ -1,6 +1,6 @@
 // China purchase tracker: front end (vanilla JS, no build step)
 'use strict';
-let ME = null, T = I18N.ar, LAST_MSG = 0, POLL = null;
+let ME = null, T = I18N.ar, LAST_MSG = 0, POLL = null, JUMP = null; // JUMP: a search result to open in the chat
 const $app = document.getElementById('app');
 
 // ---------- helpers ----------
@@ -351,6 +351,70 @@ function voiceButton(onDone) {
   return [btn, cancel];
 }
 
+// ---------- search inside the chats ----------
+// Same rules as the server: no case, no Arabic diacritics, أ/إ/آ = ا, ة = ه, ى = ي, Arabic digits = 0-9
+function normChar(c) {
+  if (/[ً-ْٰـ]/.test(c)) return '';
+  if (/[أإآٱ]/.test(c)) return 'ا';
+  if (c === 'ة') return 'ه';
+  if (c === 'ى' || c === 'ئ') return 'ي';
+  if (c === 'ؤ') return 'و';
+  if (/[٠-٩]/.test(c)) return String(c.charCodeAt(0) - 0x660);
+  return c.toLowerCase();
+}
+const searchWords = (q) => [...String(q || '')].map(normChar).join('').split(/\s+/).filter(Boolean);
+// Text with the search words wrapped in <mark>; cut to a short piece around the first match when `cut` is set
+function markText(text, q, cut) {
+  text = String(text || '');
+  const chars = [...text], map = [];
+  let n = '';
+  chars.forEach((c, i) => { const x = normChar(c); for (const _ of x) map.push(i); n += x; });
+  const hits = [];
+  for (const w of searchWords(q)) { let k = n.indexOf(w); while (k >= 0) { hits.push([map[k], map[k + w.length - 1] + 1]); k = n.indexOf(w, k + w.length); } }
+  hits.sort((a, b) => a[0] - b[0]);
+  let from = 0, to = chars.length;
+  if (cut && chars.length > 120) { const f = hits.length ? hits[0][0] : 0; from = Math.max(0, f - 40); to = Math.min(chars.length, from + 120); }
+  const out = from > 0 ? ['…'] : [];
+  let pos = from;
+  for (const [a, b] of hits) {
+    if (b <= pos || a >= to) continue;
+    const s = Math.max(a, pos), e = Math.min(b, to);
+    if (s > pos) out.push(chars.slice(pos, s).join(''));
+    out.push(h('mark', {}, chars.slice(s, e).join('')));
+    pos = e;
+  }
+  if (pos < to) out.push(chars.slice(pos, to).join(''));
+  if (to < chars.length) out.push('…');
+  return out;
+}
+function searchDialog(ag, onOpen) {
+  let scope = MULTI() ? 'all' : ag, timer = null, seq = 0;
+  const input = h('input', { type: 'search', placeholder: T.searchHint, dir: 'auto', class: 'searchbox', 'aria-label': T.search });
+  const results = h('div', { class: 'sresults' });
+  const scopes = MULTI() ? h('div', { class: 'chips' }, [['all', T.searchAll], [ag, agentNameOf(ag)]].map(([v, label]) =>
+    h('button', { class: 'chip' + (v === scope ? ' on' : ''), onclick: (e) => { scope = v; e.currentTarget.parentNode.querySelectorAll('.chip').forEach(c => c.classList.remove('on')); e.currentTarget.classList.add('on'); go(); } }, label))) : null;
+  const go = async () => {
+    const q = input.value.trim(), my = ++seq;
+    if (!q) return results.replaceChildren();
+    results.replaceChildren(h('div', { class: 'muted' }, '…'));
+    let list = [];
+    try { list = await api('/api/messages/search?q=' + encodeURIComponent(q) + '&agent=' + scope); } catch { /* offline */ }
+    if (my !== seq) return;
+    if (!list.length) return results.replaceChildren(h('div', { class: 'muted' }, T.searchNone));
+    results.replaceChildren(h('div', { class: 'muted' }, T.searchCount.replace('{n}', fmt(list.length) + (list.length >= 100 ? '+' : ''))), ...list.map(m => {
+      const show = searchWords(q).every(w => [...msgText(m)].map(normChar).join('').includes(w)) ? msgText(m) : m.hit;
+      const who = m.by_role === 'owner' ? T.owner : (ME.role === 'owner' ? agentNameOf(m.agent_id) : T.agent);
+      return h('button', { class: 'sres', onclick: () => { md.remove(); onOpen(m, q); } },
+        h('div', { class: 'meta' }, (scope === 'all' && m.by_role === 'owner' ? '💬 ' + agentNameOf(m.agent_id) + ' · ' : '') + who + ' · ' + when(m.created_at)),
+        h('div', { dir: 'auto' }, markText(show, q, true)));
+    }));
+  };
+  input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(go, 300); });
+  const md = modal(h('div', { class: 'row' }, h('b', { class: 'grow' }, '🔍 ' + T.search), h('button', { class: 'btn small', onclick: () => md.remove() }, '✕')), input, scopes, results);
+  md.classList.add('top');
+  setTimeout(() => input.focus(), 50);
+}
+
 // ---------- chat ----------
 async function renderChat() {
   const ag = ME.role === 'owner' ? curAgent() : null;
@@ -370,9 +434,12 @@ async function renderChat() {
     ...voiceButton(async (blob) => { await uploadMany([blob], (file) => api('/api/messages', { method: 'POST', body: { file, body: '', agent_id: ag } })); await poll(); }),
     ME.role === 'owner' ? h('button', { class: 'btn', onclick: () => newItemDialog(ag) }, '+ ' + T.newItem) : null,
     h('span', { class: 'grow' }), h('button', { class: 'btn primary', style: 'min-width:96px', onclick: sendText }, T.send)));
-  const presence = h('div', { class: 'presence' });
+  const presence = h('div', { class: 'presence grow' });
   const bal = h('div');
-  shell(T.tabs.chat, ME.role === 'owner' ? agentNameOf(ag) + ' + ' + T.owner : 'Dr. Mahmoud', [agentChips(ag, () => render()), presence, bal, list, h('div', { style: 'height:150px' })], composer);
+  const openHit = (m, q) => { if (ME.role === 'owner' && m.agent_id !== ag) { JUMP = { id: m.id, q }; setAgent(m.agent_id); return render(); } jumpTo(m.id, q); };
+  const searchBtn = h('button', { class: 'btn small', 'aria-label': T.search, onclick: () => searchDialog(ag, openHit) }, '🔍 ' + T.search);
+  const older = h('button', { class: 'btn small older', style: 'display:none', onclick: () => loadOlder() }, '⬆ ' + T.olderMsgs);
+  shell(T.tabs.chat, ME.role === 'owner' ? agentNameOf(ag) + ' + ' + T.owner : 'Dr. Mahmoud', [agentChips(ag, () => render()), h('div', { class: 'row' }, presence, searchBtn), bal, older, list, h('div', { style: 'height:150px' })], composer);
   const showPresence = async () => {
     try {
       const P = await api('/api/presence');
@@ -398,22 +465,67 @@ async function renderChat() {
       if (old && old.sig === sig) continue;
       if (!old) added = true;
       LAST_MSG = Math.max(LAST_MSG, m.id);
+      const el = msgEl(m);
+      if (old) old.el.replaceWith(el); else list.append(el);
+      shown.set(m.id, { el, sig });
+      if (FIRST === null || m.id < FIRST) FIRST = m.id;
+    }
+    if (FIRST_LOAD) { FIRST_LOAD = false; if (msgs.length >= 200) older.style.display = ''; }
+    if (added && !JUMP) window.scrollTo(0, document.body.scrollHeight);
+  }
+  function msgEl(m, q) {
       const cls = m.by_role === 'system' ? 'system' : m.by_role === ME.role ? 'me' : 'them';
       const who = m.by_role === 'system' ? '🤖' : m.by_role === 'owner' ? T.owner : (ME.role === 'owner' ? agentNameOf(m.agent_id) : T.agent);
       const el = (h('div', { class: 'msg ' + cls },
         m.file ? (isAudio(m.file) ? h('audio', { controls: true, preload: 'none', src: fileUrl(m.file), class: 'voice' }) : isImg(m.file) ? h('a', { href: fileUrl(m.file), target: '_blank' }, h('img', { loading: 'lazy', decoding: 'async', src: fileUrl(m.file), alt: '', onload: keepBottom })) : h('a', { href: fileUrl(m.file), target: '_blank' }, '📎')) : null,
-        msgText(m) ? h('div', {}, msgText(m)) : null,
-        m.by_role !== 'system' && m.by_role !== ME.role && msgText(m) !== m.body && m.body ? h('div', { class: 'muted', style: 'margin-top:4px' }, m.body) : null,
+        msgText(m) ? h('div', {}, q ? markText(msgText(m), q) : msgText(m)) : null,
+        m.by_role !== 'system' && m.by_role !== ME.role && msgText(m) !== m.body && m.body ? h('div', { class: 'muted', style: 'margin-top:4px' }, q ? markText(m.body, q) : m.body) : null,
         m.item_id ? h('a', { href: '#/items/' + m.item_id }, '#' + m.item_id + ' ›') : null,
         h('div', { class: 'meta' }, who + ' · ' + when(m.created_at) + (m.edited_at ? ' · ' + T.edited : ''),
           cls === 'me' ? ticks(m) : null,
           cls === 'me' && m.kind === 'text' && m.body ? h('button', { class: 'editmsg', 'aria-label': T.editMsg, onclick: () => editMsgDialog(m, poll) }, '✏️') : null)));
-      if (old) old.el.replaceWith(el); else list.append(el);
-      shown.set(m.id, { el, sig });
-    }
-    if (added) window.scrollTo(0, document.body.scrollHeight);
+      el.dataset.id = m.id;
+      return el;
   }
+  // Older messages go on top; keep the screen where it was
+  async function addOlder(msgs) {
+    const before = document.body.scrollHeight;
+    const frag = document.createDocumentFragment();
+    for (const m of msgs) {
+      if (shown.has(m.id)) continue;
+      const el = msgEl(m);
+      frag.append(el);
+      shown.set(m.id, { el, sig: [m.id, msgText(m), m.delivered_at, m.read_at, m.edited_at].join('|') });
+      if (FIRST === null || m.id < FIRST) FIRST = m.id;
+    }
+    list.prepend(frag);
+    return document.body.scrollHeight - before;
+  }
+  async function loadOlder() {
+    if (FIRST === null) return;
+    const msgs = await api('/api/messages?before=' + FIRST + (ag ? '&agent=' + ag : ''));
+    window.scrollBy(0, await addOlder(msgs));
+    if (msgs.length < 100) older.style.display = 'none';
+  }
+  // Open a search result: load back to it if needed, scroll to it, light it up and mark the words
+  async function jumpTo(id, q) {
+    JUMP = null;
+    if (!shown.has(id) && FIRST !== null && id < FIRST) {
+      try { await addOlder(await api('/api/messages?before=' + FIRST + '&from=' + Math.max(1, id - 5) + (ag ? '&agent=' + ag : ''))); } catch { /* offline */ }
+    }
+    const it = shown.get(id);
+    if (!it) return;
+    document.querySelectorAll('.msg.hit').forEach(x => x.classList.remove('hit'));
+    const m = (await api('/api/messages?before=' + (id + 1) + '&from=' + id + (ag ? '&agent=' + ag : '')).catch(() => []))[0];
+    const el = m ? msgEl(m, q) : it.el;
+    if (el !== it.el) { it.el.replaceWith(el); it.el = el; it.sig = ''; } // sig '' = draw it plain again on the next change
+    el.classList.add('hit');
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    setTimeout(() => el.classList.remove('hit'), 4000);
+  }
+  let FIRST = null, FIRST_LOAD = true;
   await poll();
+  if (JUMP) await jumpTo(JUMP.id, JUMP.q);
   let busy = false; // skip a round while the last one is still loading, or while the app is in the background
   POLL = setInterval(async () => { if (busy || document.hidden) return; busy = true; try { await poll(); if (++tick % 4 === 0) { await showPresence(); await showBal(); } } catch { /* offline */ } finally { busy = false; } }, 4000);
 }
