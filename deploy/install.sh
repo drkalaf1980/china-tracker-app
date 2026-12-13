@@ -65,7 +65,7 @@ echo "==> Copying app to $APP_DIR"
 NOLOGIN=$(command -v nologin || echo /sbin/nologin)
 id -u tracker >/dev/null 2>&1 || useradd --system --home-dir "$DATA_DIR" --shell "$NOLOGIN" tracker
 mkdir -p "$APP_DIR" "$DATA_DIR"
-cp -r "$SRC_DIR/server.js" "$SRC_DIR/ai.js" "$SRC_DIR/package.json" "$SRC_DIR/package-lock.json" "$SRC_DIR/public" "$APP_DIR/"
+cp -r "$SRC_DIR/server.js" "$SRC_DIR/ai.js" "$SRC_DIR/push.js" "$SRC_DIR/package.json" "$SRC_DIR/package-lock.json" "$SRC_DIR/public" "$APP_DIR/"
 if [ -f "$SRC_DIR/VERSION" ]; then cp "$SRC_DIR/VERSION" "$APP_DIR/VERSION"; else rm -f "$APP_DIR/VERSION"; fi
 echo "$DOMAIN" > /etc/china-tracker.domain
 (cd "$APP_DIR" && npm ci --omit=dev --no-audit --no-fund)

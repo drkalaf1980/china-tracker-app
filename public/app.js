@@ -142,7 +142,47 @@ async function boot() {
   document.addEventListener('click', () => { try { audioCtx(); } catch { /* no audio */ } }, { once: true });
   // Heartbeat while the app is open and visible, so the other side sees "online"
   setInterval(() => { if (ME && document.visibilityState === 'visible') api('/api/ping').catch(() => {}); }, 30000);
-  document.addEventListener('visibilitychange', () => { if (ME && document.visibilityState === 'visible') api('/api/ping').catch(() => {}); });
+  document.addEventListener('visibilitychange', () => {
+    if (!ME) return;
+    if (document.visibilityState === 'visible') api('/api/ping').catch(() => {});
+    else fetch('/api/ping?hidden=1', { credentials: 'same-origin', keepalive: true }).catch(() => {}); // app went to the background: send chat notifications again
+  });
+  setTimeout(pushSubscribe, 1500); // already allowed: make sure this phone is registered for push
+}
+
+// ---------- real push notifications (arrive even when the app is closed) ----------
+let PUSH_OK = false;
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+async function pushSubscribe() {
+  if (!ME || ME.pending || !pushSupported() || Notification.permission !== 'granted') return false;
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    const { key } = await api('/api/push/key');
+    if (sub && sub.options && sub.options.applicationServerKey) {
+      const old = btoa(String.fromCharCode(...new Uint8Array(sub.options.applicationServerKey))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      if (old !== key) { await sub.unsubscribe(); sub = null; }
+    }
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+    await api('/api/push/subscribe', { method: 'POST', body: sub.toJSON() });
+    return (PUSH_OK = true);
+  } catch (e) { console.warn('push', e); return false; }
+}
+async function enableNotifications() {
+  try { audioCtx(); } catch { /* no audio */ }
+  if ('Notification' in window && Notification.permission !== 'granted') await Notification.requestPermission();
+  await pushSubscribe();
+  ding(); render();
+}
+async function testNotification(btn) {
+  btn.disabled = true;
+  try {
+    if (Notification.permission !== 'granted') await enableNotifications();
+    const ok = await pushSubscribe();
+    const r = ok ? await api('/api/push/test', { method: 'POST' }) : { sent: 0 };
+    toast(r.sent ? T.pushTestSent : T.pushTestFail);
+  } catch { toast(T.pushTestFail); }
+  btn.disabled = false;
 }
 
 // ---------- alerts: sound + phone notification + badges ----------
@@ -183,15 +223,17 @@ async function checkAlerts() {
       ding();
       const text = (A.latest && A.latest.text) || T.awaitingAlert.replace('{n}', A.awaiting);
       toast(text, A.latest && A.latest.item_id ? '#/items/' + A.latest.item_id : null);
-      if (document.hidden) osNotify(text, A.latest && A.latest.item_id);
+      if (document.hidden && !PUSH_OK) osNotify(text, A.latest && A.latest.item_id); // with push on, the server already showed it
       if (!document.querySelector('.modal') && ['items', 'tasks'].includes(route().page)) render(); // show the new state right away
     }
   } catch { /* offline */ }
 }
 function notifyCard() {
-  if (!('Notification' in window) || Notification.permission === 'granted') return null;
+  if (!('Notification' in window)) return h('div', { class: 'notice' }, '🔔 ' + T.notifNoSupport);
+  if (Notification.permission === 'granted') return h('div', { class: 'notice row between' }, h('span', {}, '🔔 ' + T.notifReady),
+    h('button', { class: 'btn small', onclick: (e) => testNotification(e.currentTarget) }, T.pushTest));
   return h('div', { class: 'notice row between' }, h('span', {}, '🔔 ' + (Notification.permission === 'denied' ? T.notifBlocked : T.notifAsk)),
-    Notification.permission === 'denied' ? null : h('button', { class: 'btn small primary', onclick: async () => { audioCtx(); await Notification.requestPermission(); ding(); render(); } }, T.notifOn));
+    Notification.permission === 'denied' ? null : h('button', { class: 'btn small primary', onclick: enableNotifications }, T.notifOn));
 }
 
 function shell(title, sub, body, extra) {
