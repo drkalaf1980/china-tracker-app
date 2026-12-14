@@ -442,6 +442,8 @@ function itemView(item, user) {
     can_act: !user || canAct(user, item) };
 }
 
+// Search ignores case, Arabic diacritics and letter variants (أ/إ/آ = ا, ة = ه, ى = ي) and Arabic digits
+const normSearch = (s) => String(s || '').toLowerCase().replace(/[\u064B-\u0652\u0670\u0640]/g, '').replace(/[أإآٱ]/g, 'ا').replace(/ة/g, 'ه').replace(/[ىئ]/g, 'ي').replace(/ؤ/g, 'و').replace(/[٠-٩]/g, d => String(d.charCodeAt(0) - 0x660));
 // Each agent has their own conversation with Dr. Mahmoud (messages.agent_id)
 function sysMsg(body, item_id = null, body_ar = null, agent_id = null, body_zh = null) {
   if (agent_id == null && item_id) agent_id = (q1('SELECT agent_id FROM items WHERE id=?', item_id) || {}).agent_id;
@@ -870,6 +872,29 @@ async function api(req, res, url, user) {
 
   // The conversation: an agent always gets their own; Dr. Mahmoud picks the agent
   const convo = (asked) => role === 'agent' ? user.id : (agentById(Number(asked)) ? Number(asked) : (activeAgents()[0] || agentList()[0] || {}).id);
+  // Search inside the chats: original text and every translation. Dr. Mahmoud can search one agent or all of them.
+  if (p === '/api/messages/search' && m === 'GET') {
+    const words = normSearch(String(url.searchParams.get('q') || '').slice(0, 100)).split(/\s+/).filter(Boolean);
+    if (!words.length) return send(res, 200, []);
+    const ids = role === 'agent' ? [user.id] : url.searchParams.get('agent') === 'all' ? agentList().map(a => a.id) : [convo(url.searchParams.get('agent'))];
+    const out = [];
+    for (const msg of q(`SELECT id,agent_id,by_role,kind,body,body_ar,body_en,body_zh,body_orig,item_id,created_at FROM messages WHERE agent_id IN (${ids.map(() => '?').join(',') || 'NULL'}) AND by_role!='system' ORDER BY id DESC`, ...ids)) {
+      const texts = [msg.body, msg.body_ar, msg.body_en, msg.body_zh, msg.body_orig].filter(Boolean);
+      const hit = texts.find(t => { const n = normSearch(t); return words.every(w => n.includes(w)); }) || (words.every(w => texts.some(t => normSearch(t).includes(w))) ? texts[0] : null);
+      if (!hit) continue;
+      out.push({ ...msg, hit });
+      if (out.length >= 100) break;
+    }
+    return send(res, 200, out);
+  }
+  if (p === '/api/messages' && m === 'GET' && url.searchParams.get('before')) {
+    // Older messages for scrolling back or jumping to a search result
+    const here = convo(url.searchParams.get('agent'));
+    const before = Number(url.searchParams.get('before')), from = Number(url.searchParams.get('from') || 0);
+    const rows = from ? q('SELECT * FROM messages WHERE agent_id=? AND id<? AND id>=? ORDER BY id DESC LIMIT 2000', here, before, from)
+      : q('SELECT * FROM messages WHERE agent_id=? AND id<? ORDER BY id DESC LIMIT 100', here, before);
+    return send(res, 200, rows.reverse());
+  }
   if (p === '/api/messages' && m === 'GET') {
     const after = Number(url.searchParams.get('after') || 0);
     const since = String(url.searchParams.get('since') || '9');
