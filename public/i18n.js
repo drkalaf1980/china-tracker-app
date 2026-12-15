@@ -104,6 +104,14 @@ window.I18N = {
   Object.assign(window.I18N.en, { langName: 'English', voice: 'Voice', recording: 'tap to send', micDenied: 'Microphone is blocked. Please allow it in the browser settings.', tasksHintApproved: 'Offer approved: buy it, then mark as bought.', tasksHintQuote: 'Dr. Mahmoud asks for specifications and a price offer: open and press "Add offer".', tasksHintNew: 'New request: find the best offer and add it as an offer.', original: 'Original' });
   Object.assign(window.I18N.ar, { langName: 'عربي', voice: 'صوت', recording: 'دوس للإرسال', micDenied: 'المايك مقفول. اسمح بيه من إعدادات المتصفح.', original: 'الأصل' });
 })();
+// Changing the product photo
+(() => {
+  Object.assign(window.I18N.ar, { phProduct: 'صورة المنتج', phChange: 'تغيير الصورة', phAdd: 'إضافة صورة', phRemove: 'حذف الصورة', phRemoveQ: 'أحذف صورة المنتج دي؟', phMakeMain: 'اجعلها صورة المنتج', phChanged: '✓ الصورة اتغيرت ووصلت للوكيل' });
+  const en = { phProduct: 'Product photo', phChange: 'Change photo', phAdd: 'Add photo', phRemove: 'Remove photo', phRemoveQ: 'Remove this product photo?', phMakeMain: 'Make this the product photo', phChanged: '✓ Photo changed' };
+  const zh = { phProduct: '产品图片', phChange: '更换图片', phAdd: '添加图片', phRemove: '删除图片', phRemoveQ: '删除这张产品图片？', phMakeMain: '设为产品图片', phChanged: '✓ 图片已更换' };
+  Object.assign(window.I18N.en, en);
+  if (window.I18N.zh) Object.assign(window.I18N.zh, zh);
+})();
 // Supplier self-registration links (owner screens)
 (function () {
   const F = (o) => o;

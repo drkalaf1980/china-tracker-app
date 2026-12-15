@@ -924,20 +924,33 @@ async function renderItem(id) {
   })();
 
   // Every photo of this item in one strip at the very top: original, offers, chat, proofs
+  // Dr. Mahmoud can swap the product photo for a clearer one, remove it, or make any photo here the main one
   const photoStrip = (() => {
+    const owner = ME.role === 'owner';
     const seen = new Set(), list = [];
     const add = (file, tag) => { if (file && isImg(file) && !seen.has(file)) { seen.add(file); list.push({ file, tag }); } };
-    add(it.image, T.phMain);
-    for (const x of it.quotes || []) add(x.file, T.phOffer + (MULTI() && x.agent_name && ME.role === 'owner' ? ' · ' + x.agent_name : ''));
+    add(it.image, T.phProduct);
+    for (const x of it.quotes || []) add(x.file, T.phOffer + (MULTI() && x.agent_name && owner ? ' · ' + x.agent_name : ''));
     for (const m of it.chat_photos || []) add(m.file, T.phChat);
     for (const p of it.proofs || []) add(p.file, T.proofType[p.type] || T.phProof);
-    if (!list.length) return null;
+    const setMain = async (file) => { await api(`/api/items/${it.id}/image`, { method: 'POST', body: { file } }); refresh(); };
+    const changeBtn = owner ? h('button', { class: 'btn primary grow', onclick: () => pickFile('image/*', async (f) => {
+      const ed = await editImage(f, ''); if (!ed) return;
+      const done = await uploadMany([ed], (file) => setMain(file));
+      if (done.length) alertBox(T.phChanged);
+    }) }, it.image ? '🔄 ' + T.phChange : '➕ ' + T.phAdd) : null;
+    const removeBtn = owner && it.image ? h('button', { class: 'btn grow', onclick: () => { const md = modal(h('b', {}, T.phRemoveQ),
+      h('div', { class: 'row' }, h('button', { class: 'btn primary grow', onclick: async () => { md.remove(); await setMain(null); } }, '🗑️ ' + T.phRemove), h('button', { class: 'btn grow', onclick: () => md.remove() }, T.cancel))); } }, '🗑️ ' + T.phRemove) : null;
+    const tools = owner ? h('div', { class: 'row' }, changeBtn, removeBtn) : null;
+    if (!list.length) return owner ? h('div', { class: 'card photos' }, h('b', {}, T.photosTitle), tools) : null;
+    let cur = list[0];
     const big = h('img', { decoding: 'async', src: fileUrl(list[0].file), class: 'phbig', alt: it.title });
     const bigLink = h('a', { href: fileUrl(list[0].file), target: '_blank' }, big);
     const cap = h('div', { class: 'muted', style: 'font-size:12px' }, list[0].tag + (list.length > 1 ? ' · 1/' + list.length : ''));
+    const mainBtn = owner ? h('button', { class: 'btn', style: 'display:none', onclick: () => setMain(cur.file) }, '⭐ ' + T.phMakeMain) : null;
     const thumbs = list.length > 1 ? h('div', { class: 'phstrip' }, list.map((x, i) => h('img', { loading: 'lazy', decoding: 'async', src: fileUrl(x.file), class: 'phthumb' + (i ? '' : ' on'), alt: x.tag,
-      onclick: (e) => { big.src = fileUrl(x.file); bigLink.href = fileUrl(x.file); cap.textContent = x.tag + ' · ' + (i + 1) + '/' + list.length; e.currentTarget.parentNode.querySelectorAll('.on').forEach(n => n.classList.remove('on')); e.currentTarget.classList.add('on'); } }))) : null;
-    return h('div', { class: 'card photos' }, bigLink, cap, thumbs);
+      onclick: (e) => { cur = x; big.src = fileUrl(x.file); bigLink.href = fileUrl(x.file); cap.textContent = x.tag + ' · ' + (i + 1) + '/' + list.length; if (mainBtn) mainBtn.style.display = x.file === it.image ? 'none' : ''; e.currentTarget.parentNode.querySelectorAll('.on').forEach(n => n.classList.remove('on')); e.currentTarget.classList.add('on'); } }))) : null;
+    return h('div', { class: 'card photos' }, bigLink, cap, thumbs, mainBtn, tools);
   })();
 
   // QC compare
