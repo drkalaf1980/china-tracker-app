@@ -114,3 +114,11 @@ window.I18N = {
   Object.assign(window.I18N.en, en);
   if (window.I18N.zh) Object.assign(window.I18N.zh, en);
 })();
+// Account summary (who paid what, what is left) and the photo strip on the item page
+(function () {
+  Object.assign(window.I18N.ar, { acTitle: 'الحساب ببساطة', acYouSent: 'إنت حوّلت له (وصل)', acPending: 'تحويل لسه مستني تأكيده', acHePaid: 'هو دفع للموردين والشحن', acCom: 'عمولته', acTotalOut: 'إجمالي اللي اتصرف', acLeftPos: 'الباقي معاه من فلوسك', acLeftNeg: 'إنت مديون له', acLeftZero: 'الحساب خالص', acDues: 'لسه للموردين (بالعمولة)', acNeedMore: 'محتاج تحوّل له كمان', acEnough: 'الرصيد اللي معاه يكفي', acOpen: 'تفاصيل كل حركة تحت', photosTitle: 'صور المنتج', phMain: 'الصورة الأصلية', phOffer: 'عرض', phChat: 'شات', phProof: 'إثبات' });
+  const en = { acTitle: 'Account summary', acYouSent: 'Received from Dr. Mahmoud', acPending: 'Transfer waiting for your confirmation', acHePaid: 'You paid suppliers + shipping', acCom: 'Commission', acTotalOut: 'Total spent', acLeftPos: 'Left with you', acLeftNeg: 'Dr. Mahmoud owes you', acLeftZero: 'Settled', acDues: 'Still owed to suppliers (with commission)', acNeedMore: 'Extra money needed', acEnough: 'Your balance covers it', acOpen: 'Every entry is listed below', photosTitle: 'Photos', phMain: 'Original', phOffer: 'Offer', phChat: 'Chat', phProof: 'Proof' };
+  const zh = { acTitle: '账目汇总', acYouSent: 'Mahmoud 医生转来（已到账）', acPending: '待你确认的转账', acHePaid: '你付给供应商 + 运费', acCom: '佣金', acTotalOut: '总花费', acLeftPos: '你手上剩余', acLeftNeg: 'Mahmoud 医生欠你', acLeftZero: '已结清', acDues: '还欠供应商（含佣金）', acNeedMore: '还需要转账', acEnough: '你的余额够用', acOpen: '每一笔明细在下面', photosTitle: '图片', phMain: '原图', phOffer: '报价', phChat: '聊天', phProof: '凭证' };
+  Object.assign(window.I18N.en, en);
+  if (window.I18N.zh) Object.assign(window.I18N.zh, zh);
+})();
