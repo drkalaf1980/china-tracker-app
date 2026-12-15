@@ -433,6 +433,7 @@ async function renderChat() {
     h('button', { class: 'btn', 'aria-label': T.photo, onclick: () => pickFile('image/*', async (fs) => { fs = await editImages(fs); if (!fs) return; await uploadMany(fs, (file) => api('/api/messages', { method: 'POST', body: { file, body: '', agent_id: ag } })); await poll(); }, true) }, '📷'),
     ...voiceButton(async (blob) => { await uploadMany([blob], (file) => api('/api/messages', { method: 'POST', body: { file, body: '', agent_id: ag } })); await poll(); }),
     ME.role === 'owner' ? h('button', { class: 'btn', onclick: () => newItemDialog(ag) }, '+ ' + T.newItem) : null,
+    ME.role === 'owner' ? h('button', { class: 'btn', 'aria-label': T.xlsImport, onclick: () => importSheetDialog(ag) }, '📊 ' + T.xlsShort) : null,
     h('span', { class: 'grow' }), h('button', { class: 'btn primary', style: 'min-width:96px', onclick: sendText }, T.send)));
   const presence = h('div', { class: 'presence grow' });
   const bal = h('div');
@@ -682,6 +683,61 @@ function newItemDialog(ag) {
       const r = await api('/api/messages', { method: 'POST', body: { new_item: true, title: title.value, body: title.value, qty: qty.value, link: link.value, file, agent_ids: ids, agent_id: ids[0] } });
       m.remove(); location.hash = '#/items/' + r.item_id;
     } }, T.create), h('button', { class: 'btn', onclick: () => m.remove() }, T.cancel)));
+}
+
+// An Excel or CSV list (photo, part name, quantity on each row): read it, let Dr. Mahmoud check the rows, then create them all
+function importSheetDialog(ag) {
+  const status = h('div', { class: 'muted' }, T.xlsHelp);
+  const bar = h('div', { style: 'display:none;height:8px;background:#DCE6E2;border-radius:4px;overflow:hidden' }, h('i', { style: 'display:block;height:100%;width:0;background:#0E7C66;transition:width .2s' }));
+  const body = h('div', { style: 'display:flex;flex-direction:column;gap:8px' });
+  const m = modal(h('h2', { style: 'margin:0;font-size:17px' }, '📊 ' + T.xlsImport), status, bar, body,
+    h('div', { class: 'row' }, h('button', { class: 'btn primary grow', id: 'xls-pick', onclick: () => choose() }, '📂 ' + T.xlsPick), h('button', { class: 'btn', onclick: () => m.remove() }, T.cancel)));
+  const choose = () => pickFile('.xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv', (f) => read(f));
+  const read = (f) => {
+    status.textContent = T.xlsReading; status.className = 'muted'; bar.style.display = ''; body.replaceChildren();
+    const x = new XMLHttpRequest();
+    x.open('POST', '/api/import/sheet?name=' + encodeURIComponent(f.name || '')); x.timeout = 10 * 60 * 1000;
+    x.setRequestHeader('content-type', 'application/octet-stream');
+    x.upload.onprogress = (e) => { if (e.lengthComputable) bar.firstChild.style.width = Math.round(e.loaded / e.total * 100) + '%'; };
+    x.onload = () => {
+      bar.style.display = 'none';
+      let d = {}; try { d = JSON.parse(x.responseText); } catch { /* shown below */ }
+      if (x.status !== 200) { status.textContent = d.error === 'old_xls' ? T.xlsOld : d.error === 'too_large' ? T.xlsBig : T.xlsBad; status.className = 'err'; return; }
+      show(d);
+    };
+    x.onerror = x.ontimeout = () => { bar.style.display = 'none'; status.textContent = T.xlsNet; status.className = 'err'; };
+    x.send(f);
+  };
+  const show = (d) => {
+    if (!d.rows.length) { status.textContent = T.xlsNone; status.className = 'err'; return; }
+    const pics = d.rows.filter(r => r.image).length;
+    status.textContent = T.xlsFound.replace('{n}', fmt(d.rows.length)).replace('{p}', fmt(pics)) + (d.total > d.rows.length ? ' ' + T.xlsMax.replace('{n}', fmt(d.rows.length)) : '');
+    status.className = ''; status.style.fontWeight = '600';
+    const lines = d.rows.map(r => {
+      const on = h('input', { type: 'checkbox', checked: true, style: 'width:22px;min-height:22px;flex-shrink:0', 'aria-label': T.xlsRow + ' ' + r.row });
+      const title = h('input', { value: r.title, placeholder: T.title, style: 'min-width:0' });
+      const qty = h('input', { type: 'number', min: '1', value: String(r.qty || 1), style: 'width:76px', 'aria-label': T.qty });
+      const el = h('div', { class: 'card', style: 'flex-direction:row;align-items:center;gap:8px;padding:8px' }, on,
+        r.image ? h('img', { loading: 'lazy', decoding: 'async', class: 'thumb', src: fileUrl(r.image), alt: '' }) : h('div', { class: 'thumb' }, T.xlsNoPic),
+        h('div', { class: 'grow', style: 'display:flex;flex-direction:column;gap:4px;min-width:0' }, title,
+          h('div', { class: 'row', style: 'align-items:center;gap:6px' }, h('span', { class: 'muted' }, T.qty), qty, h('span', { class: 'muted', style: 'margin-inline-start:auto' }, T.xlsRow + ' ' + r.row))));
+      return { r, on, title, qty, el };
+    });
+    const [pick, picked] = agentPicker([ag || curAgent()], T.sendTo);
+    const go = h('button', { class: 'btn primary grow' });
+    const count = () => { const n = lines.filter(l => l.on.checked).length; go.textContent = T.xlsCreate.replace('{n}', fmt(n)); go.disabled = !n; };
+    lines.forEach(l => l.on.addEventListener('change', count)); count();
+    go.onclick = async () => {
+      const ids = picked(); if (!ids.length) return;
+      const rows = lines.filter(l => l.on.checked).map(l => ({ title: l.title.value, qty: l.qty.value, link: l.r.link, image: l.r.image }));
+      go.disabled = true; go.textContent = T.xlsSaving;
+      try { const res = await api('/api/items/bulk', { method: 'POST', body: { rows, agent_ids: ids, agent_id: ids[0] } }); m.remove(); FILTER = 'all'; location.hash = '#/items'; toast(T.xlsDone.replace('{n}', fmt(res.item_ids.length)), '#/items'); render(); }
+      catch { go.disabled = false; count(); alertBox(T.xlsNet); }
+    };
+    const pickBtn = m.querySelector('#xls-pick'); pickBtn.textContent = '📂 ' + T.xlsOther; pickBtn.classList.remove('primary');
+    body.replaceChildren(h('div', { style: 'display:flex;flex-direction:column;gap:8px;max-height:52vh;overflow:auto' }, lines.map(l => l.el)), pick || '', h('div', { class: 'row' }, go));
+  };
+  choose();
 }
 
 // ---------- items ----------

@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const ai = require('./ai');
 const webpush = require('./push');
+const { readSheet } = require('./sheet');
 
 const PORT = Number(process.env.PORT || 8080);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -727,6 +728,28 @@ function fileLooksLike(ext, b) {
     default: return false;
   }
 }
+// ---------- Excel / CSV shopping lists ----------
+const IMPORT_MAX = 500; // rows in one file
+const safeLink = (u) => { const s = String(u || '').trim().slice(0, 1000); return /^https?:\/\/\S+$/i.test(s) ? s : null; };
+// Only a picture this app saved itself (no paths from elsewhere)
+const ownUpload = (f) => { const s = String(f || ''); return /^\d{4}-\d{2}-\d{2}\/[0-9a-f]{32}\.(jpg|png|webp|gif)$/.test(s) && fs.existsSync(path.join(UPLOAD_DIR, s)) ? s : null; };
+async function mapLimit(list, n, fn) {
+  const out = new Array(list.length); let i = 0;
+  await Promise.all(Array.from({ length: Math.min(n, list.length) }, async () => { while (i < list.length) { const k = i++; out[k] = await fn(list[k]); } }));
+  return out;
+}
+// A picture link inside the sheet: download it (public web only, small, with a time limit)
+async function fetchImage(u) {
+  try {
+    const url = new URL(u);
+    if (!/^https?:$/.test(url.protocol) || /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|0\.|\[)/i.test(url.hostname) || /^\d+$/.test(url.hostname)) return Buffer.alloc(0);
+    const r = await fetch(url, { signal: AbortSignal.timeout(10000), redirect: 'follow', headers: { 'user-agent': 'Mozilla/5.0' } });
+    if (!r.ok || Number(r.headers.get('content-length') || 0) > 8 * 1024 * 1024) return Buffer.alloc(0);
+    const b = Buffer.from(await r.arrayBuffer());
+    return b.length <= 8 * 1024 * 1024 ? b : Buffer.alloc(0);
+  } catch { return Buffer.alloc(0); }
+}
+
 const EXT = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif', 'image/heic': '.heic', 'video/mp4': '.mp4', 'video/quicktime': '.mov', 'application/pdf': '.pdf', 'audio/webm': '.weba', 'audio/ogg': '.ogg', 'audio/mp4': '.m4a', 'audio/x-m4a': '.m4a', 'audio/aac': '.m4a' };
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.heic': 'image/heic', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.pdf': 'application/pdf', '.weba': 'audio/webm', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4' };
 
@@ -870,8 +893,62 @@ async function api(req, res, url, user) {
     return send(res, 200, { file: name });
   }
 
+  // An Excel (or CSV) shopping list: read it and show Dr. Mahmoud the rows before anything is created
+  if (p === '/api/import/sheet' && m === 'POST' && role === 'owner') {
+    const buf = await readBody(req, MAX_UPLOAD);
+    let sheet;
+    try { sheet = readSheet(buf, String(url.searchParams.get('name') || '')); }
+    catch (e) { return send(res, 422, { error: e.code === 'old_xls' ? 'old_xls' : 'bad_sheet' }); }
+    const rows = sheet.rows.slice(0, IMPORT_MAX);
+    const saveImage = (b) => {
+      const ext = ['.jpg', '.png', '.webp', '.gif'].find(x => fileLooksLike(x, b));
+      if (!ext) return null;
+      const day = now().slice(0, 10);
+      fs.mkdirSync(path.join(UPLOAD_DIR, day), { recursive: true });
+      const name = `${day}/${crypto.randomBytes(16).toString('hex')}${ext}`;
+      fs.writeFileSync(path.join(UPLOAD_DIR, name), b);
+      return name;
+    };
+    let fetched = 0;
+    const out = await mapLimit(rows, 4, async (r) => {
+      let image = r.picture ? saveImage(r.picture) : null;
+      if (!image && r.photo_url && fetched++ < 100) image = saveImage(await fetchImage(r.photo_url));
+      return { row: r.row, title: r.title, qty: r.qty, link: r.link, image };
+    });
+    return send(res, 200, { rows: out, total: sheet.rows.length, header_row: sheet.header_row, columns: Object.keys(sheet.columns) });
+  }
   // The conversation: an agent always gets their own; Dr. Mahmoud picks the agent
   const convo = (asked) => role === 'agent' ? user.id : (agentById(Number(asked)) ? Number(asked) : (activeAgents()[0] || agentList()[0] || {}).id);
+  // Create many items at once from the checked rows, and tell each agent once (not once per row)
+  if (p === '/api/items/bulk' && m === 'POST' && role === 'owner') {
+    const b = await json(req);
+    const rows = (Array.isArray(b.rows) ? b.rows : []).slice(0, IMPORT_MAX)
+      .map(r => ({ title: String(r.title || '').trim().slice(0, 120), qty: Math.max(1, Math.min(10_000_000, Math.round(Number(r.qty) || 1))), link: safeLink(r.link), image: ownUpload(r.image) }))
+      .filter(r => r.title || r.image);
+    if (!rows.length) return send(res, 400, { error: 'empty' });
+    const to = pickAgents(b.agent_ids, convo(b.agent_id));
+    const ids = [];
+    db.exec('BEGIN');
+    try {
+      for (const r of rows) {
+        const info = run('INSERT INTO items(title,qty,image,link,created_at,updated_at) VALUES(?,?,?,?,?,?)', r.title || 'Product', r.qty, r.image, r.link, now(), now());
+        const id = Number(info.lastInsertRowid);
+        ids.push(id);
+        invite(id, to);
+      }
+      db.exec('COMMIT');
+    } catch (e) { db.exec('ROLLBACK'); throw e; }
+    const range = ids.length > 1 ? `#${ids[0]} – #${ids[ids.length - 1]}` : `#${ids[0]}`;
+    const many = to.length > 1;
+    for (const a of to) {
+      sysMsg(`New list from Dr. Mahmoud: ${ids.length} items (${range}). Open "Items" and add your best offer on each one (specs and price).${many ? ' Other agents may also send offers.' : ''}`, null,
+        `قائمة جديدة من الإكسل: ${ids.length} صنف (${range}). اتبعتت ${many ? 'لـ ' + to.map(agentName).join(' و') : 'للوكيل'} عشان يبعت أفضل عرض لكل صنف.`, a,
+        `Mahmoud 博士的新清单：${ids.length} 个商品（${range}）。请打开「商品」，为每个商品填写最优报价（规格和价格）。${many ? '其他代理也可能报价。' : ''}`);
+      notify(a, `New list: ${ids.length} items (${range})`);
+    }
+    return send(res, 200, { ok: true, item_ids: ids });
+  }
+
   // Search inside the chats: original text and every translation. Dr. Mahmoud can search one agent or all of them.
   if (p === '/api/messages/search' && m === 'GET') {
     const words = normSearch(String(url.searchParams.get('q') || '').slice(0, 100)).split(/\s+/).filter(Boolean);
