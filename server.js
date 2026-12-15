@@ -58,6 +58,8 @@ if (/role TEXT UNIQUE/.test((q1sql("SELECT sql FROM sqlite_master WHERE name='us
 for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTEGER'], ['ledger', 'agent_id INTEGER'], ['quotes', 'agent_id INTEGER'], ['notifications', 'user_id INTEGER'], ['users', 'last_seen TEXT'], ['users', 'pin_weak INTEGER'], ['users', 'lang TEXT'], ['ledger', 'pay_kind TEXT'], ['ledger', 'status TEXT'], ['ledger', 'confirmed_at TEXT'], ['items', 'pay_due TEXT'], ['messages', 'body_zh TEXT'], ['quotes', 'specs_zh TEXT'], ['items', 'spec_request_zh TEXT'], ['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT'], ...['contact_name', 'phone', 'wechat', 'email', 'address', 'bank_name', 'bank_account', 'account_name', 'alipay', 'products', 'notes', 'status', 'source', 'submitted_ip', 'approved_at'].map(c => ['suppliers', c + ' TEXT']), ['suppliers', 'invite_id INTEGER'], ['suppliers', 'product_title TEXT'], ...['delivered_at', 'read_at', 'edited_at', 'updated_at', 'body_orig'].map(c => ['messages', c + ' TEXT'])]) {
   try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${c}`); } catch { /* already there */ }
 }
+// Product photos Dr. Mahmoud replaced (JSON list), so they stop showing on the item page
+try { db.exec('ALTER TABLE items ADD COLUMN image_old TEXT'); } catch { /* already there */ }
 const now = () => new Date().toISOString();
 const q = (sql, ...a) => db.prepare(sql).all(...a);
 const q1 = (sql, ...a) => db.prepare(sql).get(...a);
@@ -429,6 +431,7 @@ function paymentsOf(item) {
   const remaining = total != null ? r2(Math.max(0, total - paid)) : null;
   return { list, total, paid, remaining, due: remaining > 0 && list.length ? item.pay_due : null };
 }
+const oldImages = (item) => { try { return JSON.parse(item.image_old || '[]'); } catch { return []; } };
 function itemView(item, user) {
   const proofs = proofsOf(item.id);
   const owner = !user || user.role === 'owner';
@@ -441,7 +444,9 @@ function itemView(item, user) {
     invited: owner ? invitedOf(item.id).map(id => ({ id, name: agentName(id) })) : undefined,
     payments: paymentsOf(item),
     // Photos sent in the chat about this item (shown at the top of the item page)
-    chat_photos: q("SELECT file,by_role,created_at FROM messages WHERE item_id=? AND kind='image' AND file IS NOT NULL" + (owner ? '' : ' AND agent_id=?') + ' ORDER BY id', ...(owner ? [item.id] : [item.id, user.id])),
+    chat_photos: q("SELECT file,by_role,created_at FROM messages WHERE item_id=? AND kind='image' AND file IS NOT NULL" + (owner ? '' : ' AND agent_id=?') + ' ORDER BY id', ...(owner ? [item.id] : [item.id, user.id]))
+      .filter(x => !oldImages(item).includes(x.file)),
+    image_old: undefined,
     can_act: !user || canAct(user, item) };
 }
 
@@ -1053,6 +1058,26 @@ async function api(req, res, url, user) {
       }
       return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id), user));
     }
+  }
+  // Dr. Mahmoud replaces (or removes) the product photo with a clearer one; the old one leaves the item page
+  if ((r = /^\/api\/items\/(\d+)\/image$/.exec(p)) && m === 'POST' && role === 'owner') {
+    const id = Number(r[1]);
+    const item = q1('SELECT * FROM items WHERE id=?', id);
+    if (!item) return send(res, 404, { error: 'not_found' });
+    const b = await json(req);
+    const file = b.file == null ? null : ownUpload(b.file);
+    if (b.file != null && !file) return send(res, 400, { error: 'bad_file' });
+    if (file === item.image) return send(res, 200, itemView(item, user));
+    const old = oldImages(item).filter(f => f !== file);
+    if (item.image && !old.includes(item.image)) old.push(item.image);
+    run('UPDATE items SET image=?, image_old=?, updated_at=? WHERE id=?', file, JSON.stringify(old.slice(-50)), now(), id);
+    if (file) {
+      sysMsg(`#${id} ${item.title}: Dr. Mahmoud changed the product photo. Please use the new photo (open the item).`, id,
+        `#${id}: غيّرت صورة المنتج`, null, `#${id} ${item.title}：Mahmoud 医生更换了产品图片，请以新图片为准（打开该商品查看）。`);
+      const agents = item.agent_id ? [item.agent_id] : invitedOf(id);
+      for (const a of agents) notify(a, `📷 #${id} ${item.title}: new product photo`, id);
+    }
+    return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id), user));
   }
   if ((r = /^\/api\/items\/(\d+)\/proofs$/.exec(p)) && m === 'POST') {
     const id = Number(r[1]);
