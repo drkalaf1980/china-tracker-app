@@ -122,3 +122,10 @@ window.I18N = {
   Object.assign(window.I18N.en, en);
   if (window.I18N.zh) Object.assign(window.I18N.zh, zh);
 })();
+(function () {
+  Object.assign(window.I18N.ar, { acHow: 'إزاي اتحسب:', orTitle: 'الأوردرات: اتدفع كام وباقي كام', orPart: 'مدفوع مقدم، وعليه باقي', orNone: 'لسه ما اتدفعش', orNoPriceG: 'السعر مش متسجل', orFullG: 'مدفوع بالكامل', orLeft: 'باقي', orFull: 'خالص', orPaid: 'اتدفع', orNoPrice: 'مفيش سعر' });
+  const en = { acHow: 'How it is calculated:', orTitle: 'Orders: paid and still owed', orPart: 'Deposit paid, balance still owed', orNone: 'Not paid yet', orNoPriceG: 'No price entered', orFullG: 'Fully paid', orLeft: 'Owed', orFull: 'Paid', orPaid: 'Paid', orNoPrice: 'No price' };
+  const zh = { acHow: '计算方式：', orTitle: '订单：已付和未付', orPart: '已付定金，还有尾款', orNone: '还没付款', orNoPriceG: '没有价格', orFullG: '已全额付款', orLeft: '未付', orFull: '已付清', orPaid: '已付', orNoPrice: '没有价格' };
+  Object.assign(window.I18N.en, en);
+  if (window.I18N.zh) Object.assign(window.I18N.zh, zh);
+})();

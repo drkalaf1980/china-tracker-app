@@ -1110,19 +1110,39 @@ function accountSummary(L) {
   const out = L.spent + L.commission, bal = L.balance, neg = bal < -0.004, zero = Math.abs(bal) <= 0.004;
   const dues = (L.dues || []).reduce((a, d) => a + (d.remaining || 0), 0) * (1 + (L.commission_rate || 0));
   const need = dues - bal; // what the remaining supplier payments need beyond the money already with him
+  const big = h('div', { class: 'acleft big ' + (zero ? 'zero' : neg ? 'neg' : 'pos') },
+    h('div', {}, zero ? '✅ ' + T.acLeftZero : neg ? '💸 ' + T.acLeftNeg : '💰 ' + T.acLeftPos),
+    zero ? null : h('b', { dir: 'ltr' }, y(Math.abs(bal))));
   return h('div', { class: 'card account' },
     h('b', { style: 'font-size:16px' }, '🧾 ' + T.acTitle + (owner && MULTI() ? ' · ' + L.agent_name : '')),
+    big,
+    h('div', { class: 'muted', style: 'font-size:12px;margin-top:4px' }, T.acHow),
     line('💰', T.acYouSent, '+ ' + y(L.sent), 'in'),
     L.pending > 0 ? line('⏳', T.acPending, y(L.pending), 'muted') : null,
     line('🛒', T.acHePaid, '− ' + y(L.spent), 'outl'),
     line('🤝', T.acCom + ' ' + fmt(L.commission_rate * 100, 1) + '%', '− ' + y(L.commission), 'outl'),
     line('', T.acTotalOut, '− ' + y(out), 'sum'),
-    h('div', { class: 'acleft ' + (zero ? 'zero' : neg ? 'neg' : 'pos') },
-      h('div', {}, zero ? '✅ ' + T.acLeftZero : neg ? '💸 ' + T.acLeftNeg : '💰 ' + T.acLeftPos),
-      zero ? null : h('b', { dir: 'ltr' }, y(Math.abs(bal)))),
+    line('=', zero ? T.acLeftZero : neg ? T.acLeftNeg : T.acLeftPos, y(Math.abs(bal)), 'sum ' + (neg ? 'neg' : 'pos')),
     dues > 0.004 ? h('div', { class: 'acdues' }, line('📅', T.acDues, y(dues)),
       need > 0.004 ? line('➡️', T.acNeedMore, y(need), 'need') : h('div', { class: 'muted' }, '✓ ' + T.acEnough)) : null,
     h('div', { class: 'muted', style: 'font-size:12px' }, '⬇ ' + T.acOpen));
+}
+// Orders with this agent, grouped: still owed to the supplier (deposit paid), not paid yet, fully paid
+function ordersCard(L) {
+  const os = L.orders || [];
+  if (!os.length) return null;
+  const y = (x) => fmt(x, 2) + ' ¥', today = new Date().toISOString().slice(0, 10);
+  const row = (o) => h('a', { href: '#/items/' + o.id, class: 'ordrow ' + o.state },
+    h('div', { class: 'grow' }, h('b', {}, '#' + o.id + ' ' + o.title),
+      h('div', { class: 'muted' }, T.status[o.status] + (o.due ? ' · ' + (o.due < today ? '⚠️ ' + T.payLate : T.payDue) + ': ' + o.due : ''))),
+    o.state === 'noprice' ? h('div', { class: 'muted' }, T.orNoPrice) : h('div', { class: 'ordnum' },
+      o.left > 0.004 ? h('b', { dir: 'ltr', class: 'left' }, T.orLeft + ' ' + y(o.left)) : h('b', { class: 'ok' }, '✓ ' + T.orFull),
+      h('div', { class: 'muted', dir: 'auto' }, T.orPaid + ' ' + fmt(o.paid, 2) + ' / ' + fmt(o.total, 2))));
+  const group = (state, title) => { const g = os.filter(o => o.state === state); if (!g.length) return null;
+    const sum = g.reduce((a, o) => a + (o.left || 0), 0);
+    return h('div', { class: 'ordgrp' }, h('div', { class: 'row between' }, h('b', {}, title + ' (' + g.length + ')'), sum > 0.004 ? h('b', { dir: 'ltr', class: 'left' }, y(sum)) : null), g.map(row)); };
+  return h('div', { class: 'card' }, h('b', { style: 'font-size:16px' }, '📦 ' + T.orTitle),
+    group('part', '🟠 ' + T.orPart), group('none', '🔴 ' + T.orNone), group('noprice', '⚪ ' + T.orNoPriceG), group('full', '🟢 ' + T.orFullG));
 }
 
 async function renderLedger() {
@@ -1141,10 +1161,7 @@ async function renderLedger() {
     agentChips(ag, () => renderLedger()),
     ...confirmBoxes(L.rows.filter(r => r.kind === 'transfer_in' && (r.status === 'pending' || r.status === 'rejected')).reverse(), renderLedger),
     accountSummary(L),
-    (L.dues || []).length ? h('div', { class: 'card' }, h('b', {}, '📅 ' + T.duesTitle), L.dues.map(d => { const late = d.due && d.due < new Date().toISOString().slice(0, 10);
-      return h('a', { href: '#/items/' + d.id, class: 'row between', style: 'text-decoration:none;color:inherit;border-top:1px solid #EEE;padding-top:6px' },
-        h('div', {}, h('b', {}, '#' + d.id + ' ' + d.title), h('div', { class: 'muted', style: late ? 'color:#B42318;font-weight:600' : '' }, (late ? '⚠️ ' + T.payLate : T.payDue) + ': ' + (d.due || T.noDue))),
-        h('div', { style: 'text-align:end' }, h('b', { dir: 'ltr' }, fmt(d.remaining, 2) + ' ¥'), h('div', { class: 'muted' }, T.payPaid + ' ' + fmt(d.paid, 2)))); })) : null,
+    ordersCard(L),
     L.unproven.length ? h('div', { class: 'notice' }, T.unproven + ': ', L.unproven.map(u => h('a', { href: '#/items/' + u.id, style: 'margin-inline-end:8px' }, '#' + u.id))) : null,
     owner ? h('div', { class: 'card' }, h('b', {}, '💰 ' + T.addTransfer), h('div', { class: 'muted' }, T.addTransferHint),
       h('div', { class: 'grid2' }, h('label', { for: 'l-amt' }, T.amount, amt), h('label', { for: 'l-note' }, T.note, note)),
