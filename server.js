@@ -1269,7 +1269,15 @@ async function api(req, res, url, user) {
     const dues = q("SELECT DISTINCT i.* FROM items i JOIN ledger l ON l.item_id=i.id AND l.pay_kind IS NOT NULL WHERE i.agent_id=?", ag)
       .map(i => ({ id: i.id, title: i.title, ...paymentsOf(i) })).filter(x => x.remaining > 0).map(({ list, ...x }) => x)
       .sort((a, b) => (a.due || '9999').localeCompare(b.due || '9999'));
-    return send(res, 200, { agent_id: ag, agent_name: agentName(ag), commission_rate: c, rows, ...balanceOf(ag), unproven, dues });
+    // Every order given to this agent: what it costs, what was paid to the supplier, and what is still left
+    const orders = q("SELECT * FROM items WHERE agent_id=? AND status!='requested' ORDER BY id DESC", ag).map(i => {
+      const P = paymentsOf(i);
+      const paid = P.list.length ? P.paid : (P.total != null ? P.total : 0); // no supplier payments recorded: the full price was taken at "bought"
+      const left = P.total != null ? r2(Math.max(0, P.total - paid)) : null;
+      return { id: i.id, title: i.title, status: i.status, total: P.total, paid: r2(paid), left, due: left > 0 ? i.pay_due : null, partial: P.list.length > 0 && left > 0,
+        domestic: i.domestic_ship_rmb || 0, state: P.total == null ? 'noprice' : left > 0.004 ? (paid > 0.004 ? 'part' : 'none') : 'full' };
+    });
+    return send(res, 200, { agent_id: ag, agent_name: agentName(ag), commission_rate: c, rows, ...balanceOf(ag), unproven, dues, orders });
   }
   if (p === '/api/ledger' && m === 'POST') {
     const b = await json(req);
