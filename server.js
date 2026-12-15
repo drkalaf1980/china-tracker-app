@@ -440,6 +440,8 @@ function itemView(item, user) {
     agent_name: item.agent_id ? agentName(item.agent_id) : null,
     invited: owner ? invitedOf(item.id).map(id => ({ id, name: agentName(id) })) : undefined,
     payments: paymentsOf(item),
+    // Photos sent in the chat about this item (shown at the top of the item page)
+    chat_photos: q("SELECT file,by_role,created_at FROM messages WHERE item_id=? AND kind='image' AND file IS NOT NULL" + (owner ? '' : ' AND agent_id=?') + ' ORDER BY id', ...(owner ? [item.id] : [item.id, user.id])),
     can_act: !user || canAct(user, item) };
 }
 

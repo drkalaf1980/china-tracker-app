@@ -923,11 +923,29 @@ async function renderItem(id) {
     return h('div', { class: 'card' }, h('b', {}, T.quotes), sentTo, reqBox, compare, list.length ? list : (it.quote_requested_at ? h('div', { class: 'muted' }, T.noOffers) : null), addBtn);
   })();
 
+  // Every photo of this item in one strip at the very top: original, offers, chat, proofs
+  const photoStrip = (() => {
+    const seen = new Set(), list = [];
+    const add = (file, tag) => { if (file && isImg(file) && !seen.has(file)) { seen.add(file); list.push({ file, tag }); } };
+    add(it.image, T.phMain);
+    for (const x of it.quotes || []) add(x.file, T.phOffer + (MULTI() && x.agent_name && ME.role === 'owner' ? ' · ' + x.agent_name : ''));
+    for (const m of it.chat_photos || []) add(m.file, T.phChat);
+    for (const p of it.proofs || []) add(p.file, T.proofType[p.type] || T.phProof);
+    if (!list.length) return null;
+    const big = h('img', { decoding: 'async', src: fileUrl(list[0].file), class: 'phbig', alt: it.title });
+    const bigLink = h('a', { href: fileUrl(list[0].file), target: '_blank' }, big);
+    const cap = h('div', { class: 'muted', style: 'font-size:12px' }, list[0].tag + (list.length > 1 ? ' · 1/' + list.length : ''));
+    const thumbs = list.length > 1 ? h('div', { class: 'phstrip' }, list.map((x, i) => h('img', { loading: 'lazy', decoding: 'async', src: fileUrl(x.file), class: 'phthumb' + (i ? '' : ' on'), alt: x.tag,
+      onclick: (e) => { big.src = fileUrl(x.file); bigLink.href = fileUrl(x.file); cap.textContent = x.tag + ' · ' + (i + 1) + '/' + list.length; e.currentTarget.parentNode.querySelectorAll('.on').forEach(n => n.classList.remove('on')); e.currentTarget.classList.add('on'); } }))) : null;
+    return h('div', { class: 'card photos' }, bigLink, cap, thumbs);
+  })();
+
   // QC compare
   const qc = it.proofs.filter(p => p.type === 'qc_media' || p.type === 'warehouse_photo');
 
   shell('#' + it.id + ' · ' + it.title, (it.qty || 1) + ' × · ' + T.status[it.status] + (MULTI() && it.agent_name ? ' · 👤 ' + it.agent_name : ''), [
     h('a', { href: '#/items' }, '‹ ' + T.back),
+    photoStrip,
     missingCard,
     quotesCard,
     paymentsCard(it, refresh),
@@ -945,7 +963,6 @@ async function renderItem(id) {
     ME.role === 'owner' && ['arrived', 'rated'].includes(it.status) ? h('div', { class: 'card' }, h('b', {}, T.rating),
       h('div', { class: 'row' }, ['good', 'ok', 'bad'].map(r => h('button', { class: 'btn grow' + (it.rating === r ? ' primary' : ''), onclick: async () => { await api('/api/items/' + id, { method: 'PATCH', body: { rating: r } }); if (it.status === 'arrived') await api(`/api/items/${id}/status`, { method: 'POST', body: { to: 'rated' } }); refresh(); } }, T[r]))),
       field('rating_note', T.note, it.rating_note, 'text')) : null,
-    it.image ? h('img', { loading: 'lazy', decoding: 'async', src: fileUrl(it.image), style: 'width:100%;border-radius:14px', alt: it.title }) : null,
     it.link ? h('a', { href: it.link, target: '_blank', rel: 'noopener' }, it.link) : null
   ]);
 }
@@ -1086,6 +1103,28 @@ async function balanceStrip(ag, reload) {
   } catch { return null; }
 }
 
+// The whole account on one card: what he sent, what the agent paid, commission, and what is left (or owed)
+function accountSummary(L) {
+  const owner = ME.role === 'owner', y = (x) => fmt(x, 2) + ' ¥';
+  const line = (icon, label, val, cls) => h('div', { class: 'acline ' + (cls || '') }, h('span', {}, icon + ' ' + label), h('b', { dir: 'ltr' }, val));
+  const out = L.spent + L.commission, bal = L.balance, neg = bal < -0.004, zero = Math.abs(bal) <= 0.004;
+  const dues = (L.dues || []).reduce((a, d) => a + (d.remaining || 0), 0) * (1 + (L.commission_rate || 0));
+  const need = dues - bal; // what the remaining supplier payments need beyond the money already with him
+  return h('div', { class: 'card account' },
+    h('b', { style: 'font-size:16px' }, '🧾 ' + T.acTitle + (owner && MULTI() ? ' · ' + L.agent_name : '')),
+    line('💰', T.acYouSent, '+ ' + y(L.sent), 'in'),
+    L.pending > 0 ? line('⏳', T.acPending, y(L.pending), 'muted') : null,
+    line('🛒', T.acHePaid, '− ' + y(L.spent), 'outl'),
+    line('🤝', T.acCom + ' ' + fmt(L.commission_rate * 100, 1) + '%', '− ' + y(L.commission), 'outl'),
+    line('', T.acTotalOut, '− ' + y(out), 'sum'),
+    h('div', { class: 'acleft ' + (zero ? 'zero' : neg ? 'neg' : 'pos') },
+      h('div', {}, zero ? '✅ ' + T.acLeftZero : neg ? '💸 ' + T.acLeftNeg : '💰 ' + T.acLeftPos),
+      zero ? null : h('b', { dir: 'ltr' }, y(Math.abs(bal)))),
+    dues > 0.004 ? h('div', { class: 'acdues' }, line('📅', T.acDues, y(dues)),
+      need > 0.004 ? line('➡️', T.acNeedMore, y(need), 'need') : h('div', { class: 'muted' }, '✓ ' + T.acEnough)) : null,
+    h('div', { class: 'muted', style: 'font-size:12px' }, '⬇ ' + T.acOpen));
+}
+
 async function renderLedger() {
   const ag = ME.role === 'owner' ? curAgent() : null;
   const L = await api('/api/ledger' + (ag ? '?agent=' + ag : ''));
@@ -1100,12 +1139,8 @@ async function renderLedger() {
   const rowTitle = (r) => r.kind === 'transfer_in' ? '💰 ' + T.transferArrived : '#' + r.item_id + ' ' + (r.title || '') + ' · ' + (r.pay_kind ? T.payKind[r.pay_kind] : r.note === 'domestic' ? T.domestic : r.note === 'purchase' ? T.goods : r.note);
   shell(T.tabs.ledger, MULTI() ? '👤 ' + L.agent_name + ' · ' + T.commission + ' ' + fmt(L.commission_rate * 100, 1) + '%' : null, [
     agentChips(ag, () => renderLedger()),
-    balanceView(L, owner ? L.agent_name : null),
     ...confirmBoxes(L.rows.filter(r => r.kind === 'transfer_in' && (r.status === 'pending' || r.status === 'rejected')).reverse(), renderLedger),
-    h('div', { class: 'grid4', style: 'grid-template-columns:repeat(3,minmax(0,1fr))' },
-      h('div', { class: 'stat' }, h('span', {}, owner ? T.sent : T.sentAgent), h('b', {}, fmt(L.sent) + ' ¥')),
-      h('div', { class: 'stat' }, h('span', {}, T.spent), h('b', {}, fmt(L.spent) + ' ¥')),
-      h('div', { class: 'stat' }, h('span', {}, T.commission + ' ' + fmt(L.commission_rate * 100, 1) + '%'), h('b', {}, fmt(L.commission) + ' ¥'))),
+    accountSummary(L),
     (L.dues || []).length ? h('div', { class: 'card' }, h('b', {}, '📅 ' + T.duesTitle), L.dues.map(d => { const late = d.due && d.due < new Date().toISOString().slice(0, 10);
       return h('a', { href: '#/items/' + d.id, class: 'row between', style: 'text-decoration:none;color:inherit;border-top:1px solid #EEE;padding-top:6px' },
         h('div', {}, h('b', {}, '#' + d.id + ' ' + d.title), h('div', { class: 'muted', style: late ? 'color:#B42318;font-weight:600' : '' }, (late ? '⚠️ ' + T.payLate : T.payDue) + ': ' + (d.due || T.noDue))),
