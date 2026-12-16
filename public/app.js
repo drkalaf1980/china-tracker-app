@@ -78,6 +78,11 @@ async function uploadMany(files, each) {
 const fileUrl = (f) => '/files/' + f.split('/').map(encodeURIComponent).join('/');
 const isAudio = (f) => /\.(weba|ogg|m4a)$/i.test(f || '');
 const isImg = (f) => /\.(jpe?g|png|webp|gif|heic)$/i.test(f || '');
+const isVid = (f) => /\.(mp4|mov|webm)$/i.test(f || '');
+// A small square preview of a photo or a video (videos show their first frame with ▶ on top)
+const mediaThumb = (f, cls, extra = {}) => isVid(f)
+  ? h('span', { class: cls + ' vthumb', ...extra }, h('video', { src: fileUrl(f) + '#t=0.1', muted: true, playsinline: true, preload: 'metadata' }), h('b', {}, '▶'))
+  : h('img', { loading: 'lazy', decoding: 'async', src: fileUrl(f), class: cls, alt: '', ...extra });
 // Dr. Mahmoud sees Arabic; an agent sees Chinese unless they switched to English
 const LANG = () => !ME ? 'ar' : ME.role === 'owner' ? 'ar' : (ME.lang === 'en' ? 'en' : 'zh');
 const langT = () => I18N[LANG()];
@@ -430,7 +435,7 @@ async function renderChat() {
   // Enter sends on a computer; on a phone Enter makes a new line and the Send button sends
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && matchMedia('(pointer:fine)').matches) { e.preventDefault(); sendText(); } });
   const composer = h('div', { class: 'composer' }, input, h('div', { class: 'row' },
-    h('button', { class: 'btn', 'aria-label': T.photo, onclick: () => pickFile('image/*', async (fs) => { fs = await editImages(fs); if (!fs) return; await uploadMany(fs, (file) => api('/api/messages', { method: 'POST', body: { file, body: '', agent_id: ag } })); await poll(); }, true) }, '📷'),
+    h('button', { class: 'btn', 'aria-label': T.photo, onclick: () => pickFile('image/*,video/*', async (fs) => { fs = await editImages(fs); if (!fs) return; await uploadMany(fs, (file) => api('/api/messages', { method: 'POST', body: { file, body: '', agent_id: ag } })); await poll(); }, true) }, '📷'),
     ...voiceButton(async (blob) => { await uploadMany([blob], (file) => api('/api/messages', { method: 'POST', body: { file, body: '', agent_id: ag } })); await poll(); }),
     ME.role === 'owner' ? h('button', { class: 'btn', onclick: () => newItemDialog(ag) }, '+ ' + T.newItem) : null,
     ME.role === 'owner' ? h('button', { class: 'btn', 'aria-label': T.xlsImport, onclick: () => importSheetDialog(ag) }, '📊 ' + T.xlsShort) : null,
@@ -478,7 +483,7 @@ async function renderChat() {
       const cls = m.by_role === 'system' ? 'system' : m.by_role === ME.role ? 'me' : 'them';
       const who = m.by_role === 'system' ? '🤖' : m.by_role === 'owner' ? T.owner : (ME.role === 'owner' ? agentNameOf(m.agent_id) : T.agent);
       const el = (h('div', { class: 'msg ' + cls },
-        m.file ? (isAudio(m.file) ? h('audio', { controls: true, preload: 'none', src: fileUrl(m.file), class: 'voice' }) : isImg(m.file) ? h('a', { href: fileUrl(m.file), target: '_blank' }, h('img', { loading: 'lazy', decoding: 'async', src: fileUrl(m.file), alt: '', onload: keepBottom })) : h('a', { href: fileUrl(m.file), target: '_blank' }, '📎')) : null,
+        m.file ? (isAudio(m.file) ? h('audio', { controls: true, preload: 'none', src: fileUrl(m.file), class: 'voice' }) : isImg(m.file) ? h('a', { href: fileUrl(m.file), target: '_blank' }, h('img', { loading: 'lazy', decoding: 'async', src: fileUrl(m.file), alt: '', onload: keepBottom })) : isVid(m.file) ? h('video', { controls: true, playsinline: true, preload: 'metadata', src: fileUrl(m.file) + '#t=0.1', class: 'chatvid' }) : h('a', { href: fileUrl(m.file), target: '_blank' }, '📎')) : null,
         msgText(m) ? h('div', {}, q ? markText(msgText(m), q) : msgText(m)) : null,
         m.by_role !== 'system' && m.by_role !== ME.role && msgText(m) !== m.body && m.body ? h('div', { class: 'muted', style: 'margin-top:4px' }, q ? markText(m.body, q) : m.body) : null,
         m.item_id ? h('a', { href: '#/items/' + m.item_id }, '#' + m.item_id + ' ›') : null,
@@ -670,17 +675,26 @@ function editMsgDialog(m, after) {
 }
 
 function newItemDialog(ag) {
-  let file = null;
+  let files = []; // uploaded photos and videos, in order; the first photo is the product photo
   const [pick, picked] = agentPicker([ag || curAgent()], T.sendTo);
   const title = h('input', { id: 'ni-title' }), qty = h('input', { id: 'ni-qty', type: 'number', min: '1', value: '1' }), link = h('input', { id: 'ni-link', type: 'url' });
-  const prev = h('div', { class: 'thumb' }, T.photo);
+  const prev = h('div', { class: 'nimedia' });
+  const draw = () => prev.replaceChildren(...files.map((f, i) => h('span', { class: 'nicell' }, mediaThumb(f, 'thumb'),
+    i === files.findIndex(isImg) ? h('i', { class: 'nimain' }, '⭐') : null,
+    h('button', { class: 'nix', 'aria-label': T.phRemove, onclick: () => { files.splice(i, 1); draw(); } }, '✕'))));
+  const add = () => pickFile('image/*,video/*', async (fs) => {
+    const ed = await editImages(fs); if (!ed) return;
+    const up = await uploadMany(ed, () => {});
+    files = files.concat(up); draw();
+  }, true);
   const m = modal(h('h2', { style: 'margin:0;font-size:17px' }, T.newItemTitle),
-    h('button', { class: 'btn', onclick: () => pickFile('image/*', async (f) => { const ed = await editImages([f]); if (!ed) return; [file] = await uploadMany(ed, () => {}); if (file) prev.replaceChildren(h('img', { loading: 'lazy', decoding: 'async', src: fileUrl(file), class: 'thumb', alt: '' })); }) }, '📷 ' + T.photo), prev,
+    h('button', { class: 'btn', onclick: add }, '📷 ' + T.phAddMany), h('div', { class: 'muted', style: 'font-size:12px' }, T.phManyHint), prev,
     h('label', { for: 'ni-title' }, T.title, title), h('label', { for: 'ni-qty' }, T.qty, qty), h('label', { for: 'ni-link' }, T.link, link), pick,
     h('div', { class: 'row' }, h('button', { class: 'btn primary grow', onclick: async () => {
-      if (!title.value.trim() && !file) return;
+      if (!title.value.trim() && !files.length) return;
       const ids = picked(); if (!ids.length) return;
-      const r = await api('/api/messages', { method: 'POST', body: { new_item: true, title: title.value, body: title.value, qty: qty.value, link: link.value, file, agent_ids: ids, agent_id: ids[0] } });
+      const file = files.find(isImg) || null, media = files.filter(f => f !== file);
+      const r = await api('/api/messages', { method: 'POST', body: { new_item: true, title: title.value, body: title.value, qty: qty.value, link: link.value, file, media, agent_ids: ids, agent_id: ids[0] } });
       m.remove(); location.hash = '#/items/' + r.item_id;
     } }, T.create), h('button', { class: 'btn', onclick: () => m.remove() }, T.cancel)));
 }
@@ -928,29 +942,57 @@ async function renderItem(id) {
   const photoStrip = (() => {
     const owner = ME.role === 'owner';
     const seen = new Set(), list = [];
-    const add = (file, tag) => { if (file && isImg(file) && !seen.has(file)) { seen.add(file); list.push({ file, tag }); } };
-    add(it.image, T.phProduct);
+    const add = (file, tag, kind) => { if (file && (isImg(file) || isVid(file)) && !seen.has(file)) { seen.add(file); list.push({ file, tag, kind }); } };
+    add(it.image, T.phProduct, 'main');
+    for (const f of it.media || []) add(f, T.phProduct, 'media');
     for (const x of it.quotes || []) add(x.file, T.phOffer + (MULTI() && x.agent_name && owner ? ' · ' + x.agent_name : ''));
     for (const m of it.chat_photos || []) add(m.file, T.phChat);
     for (const p of it.proofs || []) add(p.file, T.proofType[p.type] || T.phProof);
     const setMain = async (file) => { await api(`/api/items/${it.id}/image`, { method: 'POST', body: { file } }); refresh(); };
-    const changeBtn = owner ? h('button', { class: 'btn primary grow', onclick: () => pickFile('image/*', async (f) => {
+    const media = async (body) => { await api(`/api/items/${it.id}/media`, { method: 'POST', body }); refresh(); };
+    const addBtn = owner ? h('button', { class: 'btn primary grow', onclick: () => pickFile('image/*,video/*', async (fs) => {
+      const ed = await editImages(fs); if (!ed) return;
+      const up = await uploadMany(ed, () => {});
+      if (!up.length) return;
+      try { await media({ add: up }); alertBox(T.phAdded); } catch { alertBox(T.upFail.replace('{n}', fmt(up.length))); }
+    }, true) }, '➕ ' + T.phAddMany) : null;
+    const changeBtn = owner && it.image ? h('button', { class: 'btn grow', onclick: () => pickFile('image/*', async (f) => {
       const ed = await editImage(f, ''); if (!ed) return;
       const done = await uploadMany([ed], (file) => setMain(file));
       if (done.length) alertBox(T.phChanged);
-    }) }, it.image ? '🔄 ' + T.phChange : '➕ ' + T.phAdd) : null;
-    const removeBtn = owner && it.image ? h('button', { class: 'btn grow', onclick: () => { const md = modal(h('b', {}, T.phRemoveQ),
-      h('div', { class: 'row' }, h('button', { class: 'btn primary grow', onclick: async () => { md.remove(); await setMain(null); } }, '🗑️ ' + T.phRemove), h('button', { class: 'btn grow', onclick: () => md.remove() }, T.cancel))); } }, '🗑️ ' + T.phRemove) : null;
-    const tools = owner ? h('div', { class: 'row' }, changeBtn, removeBtn) : null;
+    }) }, '🔄 ' + T.phChange) : null;
+    const tools = owner ? h('div', { class: 'row', style: 'flex-wrap:wrap' }, addBtn, changeBtn) : null;
     if (!list.length) return owner ? h('div', { class: 'card photos' }, h('b', {}, T.photosTitle), tools) : null;
-    let cur = list[0];
-    const big = h('img', { decoding: 'async', src: fileUrl(list[0].file), class: 'phbig', alt: it.title });
-    const bigLink = h('a', { href: fileUrl(list[0].file), target: '_blank' }, big);
-    const cap = h('div', { class: 'muted', style: 'font-size:12px' }, list[0].tag + (list.length > 1 ? ' · 1/' + list.length : ''));
-    const mainBtn = owner ? h('button', { class: 'btn', style: 'display:none', onclick: () => setMain(cur.file) }, '⭐ ' + T.phMakeMain) : null;
-    const thumbs = list.length > 1 ? h('div', { class: 'phstrip' }, list.map((x, i) => h('img', { loading: 'lazy', decoding: 'async', src: fileUrl(x.file), class: 'phthumb' + (i ? '' : ' on'), alt: x.tag,
-      onclick: (e) => { cur = x; big.src = fileUrl(x.file); bigLink.href = fileUrl(x.file); cap.textContent = x.tag + ' · ' + (i + 1) + '/' + list.length; if (mainBtn) mainBtn.style.display = x.file === it.image ? 'none' : ''; e.currentTarget.parentNode.querySelectorAll('.on').forEach(n => n.classList.remove('on')); e.currentTarget.classList.add('on'); } }))) : null;
-    return h('div', { class: 'card photos' }, bigLink, cap, thumbs, mainBtn, tools);
+    let at = 0;
+    const rtl = document.documentElement.dir === 'rtl';
+    const stage = h('div', { class: 'phstage' });
+    const cap = h('div', { class: 'muted', style: 'font-size:12px' });
+    const mainBtn = owner ? h('button', { class: 'btn', onclick: () => setMain(list[at].file) }, '⭐ ' + T.phMakeMain) : null;
+    const delBtn = owner ? h('button', { class: 'btn', onclick: () => { const x = list[at]; const md = modal(h('b', {}, isVid(x.file) ? T.phRemoveVidQ : T.phRemoveQ),
+      h('div', { class: 'row' }, h('button', { class: 'btn primary grow', onclick: async () => { md.remove(); if (x.kind === 'main') await setMain(null); else await media({ remove: x.file }); } }, '🗑️ ' + T.phRemove), h('button', { class: 'btn grow', onclick: () => md.remove() }, T.cancel))); } }, '🗑️') : null;
+    const thumbs = list.length > 1 ? h('div', { class: 'phstrip' }, list.map((x, i) => mediaThumb(x.file, 'phthumb', { onclick: () => show(i) }))) : null;
+    const show = (i) => {
+      at = (i + list.length) % list.length;
+      const x = list[at];
+      stage.querySelectorAll('video').forEach(v => v.pause());
+      stage.replaceChildren(isVid(x.file)
+        ? h('video', { class: 'phbig', controls: true, playsinline: true, preload: 'metadata', src: fileUrl(x.file) + '#t=0.1' })
+        : h('a', { href: fileUrl(x.file), target: '_blank' }, h('img', { decoding: 'async', src: fileUrl(x.file), class: 'phbig', alt: it.title })),
+        // Previous sits on the reading start side (right in Arabic), next on the other side
+        list.length > 1 ? h('button', { class: 'phnav ' + (rtl ? 'r' : 'l'), 'aria-label': '‹', onclick: () => show(at - 1) }, rtl ? '›' : '‹') : null,
+        list.length > 1 ? h('button', { class: 'phnav ' + (rtl ? 'l' : 'r'), 'aria-label': '›', onclick: () => show(at + 1) }, rtl ? '‹' : '›') : null);
+      cap.textContent = x.tag + (isVid(x.file) ? ' · 🎬' : '') + (list.length > 1 ? ' · ' + fmt(at + 1) + '/' + fmt(list.length) : '');
+      if (mainBtn) mainBtn.style.display = x.kind !== 'main' && isImg(x.file) ? '' : 'none';
+      if (delBtn) delBtn.style.display = x.kind === 'main' || x.kind === 'media' ? '' : 'none';
+      if (thumbs) thumbs.querySelectorAll('.phthumb').forEach((n, k) => { n.classList.toggle('on', k === at); if (k === at) n.scrollIntoView({ block: 'nearest', inline: 'nearest' }); });
+    };
+    // Swipe left or right on the big photo to go to the next one
+    let sx = null;
+    stage.addEventListener('touchstart', (e) => { sx = e.touches[0].clientX; }, { passive: true });
+    stage.addEventListener('touchend', (e) => { if (sx == null) return; const dx = e.changedTouches[0].clientX - sx; sx = null; if (Math.abs(dx) > 40 && list.length > 1) show(at + (dx < 0 ? 1 : -1) * (rtl ? -1 : 1)); }, { passive: true });
+    const card = h('div', { class: 'card photos' }, stage, cap, thumbs, owner ? h('div', { class: 'row' }, mainBtn, delBtn) : null, tools);
+    show(0);
+    return card;
   })();
 
   // QC compare

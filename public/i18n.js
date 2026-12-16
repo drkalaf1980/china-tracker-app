@@ -137,3 +137,11 @@ window.I18N = {
   Object.assign(window.I18N.en, en);
   if (window.I18N.zh) Object.assign(window.I18N.zh, zh);
 })();
+// Several photos and videos for one product
+(() => {
+  Object.assign(window.I18N.ar, { phAddMany: 'صور وفيديوهات', phManyHint: 'تقدر تختار كذا صورة وفيديو مرة واحدة. أول صورة هي صورة المنتج.', phAdded: '✓ اتضافت ووصلت للوكيل', phRemoveVidQ: 'أحذف الفيديو ده؟' });
+  const en = { phAddMany: 'Photos & videos', phManyHint: 'You can pick several photos and videos at once. The first photo is the product photo.', phAdded: '✓ Added', phRemoveVidQ: 'Remove this video?' };
+  const zh = { phAddMany: '图片和视频', phManyHint: '可以一次选择多张图片和视频，第一张图片为产品图片。', phAdded: '✓ 已添加', phRemoveVidQ: '删除这个视频？' };
+  Object.assign(window.I18N.en, en);
+  if (window.I18N.zh) Object.assign(window.I18N.zh, zh);
+})();
