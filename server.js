@@ -17,6 +17,7 @@ const REMINDER_HOUR = Number(process.env.REMINDER_HOUR || 9); // local hour in T
 const TZ = process.env.APP_TZ || 'Africa/Cairo';
 const STALL_DAYS = Number(process.env.STALL_DAYS || 2);
 const MAX_UPLOAD = 25 * 1024 * 1024;
+const MAX_VIDEO = 200 * 1024 * 1024; // videos go straight to disk, never held in memory
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 const db = new DatabaseSync(path.join(DATA_DIR, 'app.db'));
@@ -60,6 +61,8 @@ for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTE
 }
 // Product photos Dr. Mahmoud replaced (JSON list), so they stop showing on the item page
 try { db.exec('ALTER TABLE items ADD COLUMN image_old TEXT'); } catch { /* already there */ }
+// More photos and videos of the product, after the main photo (JSON list, in order)
+try { db.exec('ALTER TABLE items ADD COLUMN media TEXT'); } catch { /* already there */ }
 const now = () => new Date().toISOString();
 const q = (sql, ...a) => db.prepare(sql).all(...a);
 const q1 = (sql, ...a) => db.prepare(sql).get(...a);
@@ -447,6 +450,7 @@ function itemView(item, user) {
     chat_photos: q("SELECT file,by_role,created_at FROM messages WHERE item_id=? AND kind='image' AND file IS NOT NULL" + (owner ? '' : ' AND agent_id=?') + ' ORDER BY id', ...(owner ? [item.id] : [item.id, user.id]))
       .filter(x => !oldImages(item).includes(x.file)),
     image_old: undefined,
+    media: mediaOf(item),
     can_act: !user || canAct(user, item) };
 }
 
@@ -729,17 +733,47 @@ function fileLooksLike(ext, b) {
     case '.webp': return at(0, 'RIFF') && at(8, 'WEBP');
     case '.pdf': return at(0, '%PDF-');
     case '.heic': case '.mp4': case '.m4a': return at(4, 'ftyp');
-    case '.weba': return b[0] === 0x1A && b[1] === 0x45 && b[2] === 0xDF && b[3] === 0xA3; // WebM / Matroska
+    case '.weba': case '.webm': return b[0] === 0x1A && b[1] === 0x45 && b[2] === 0xDF && b[3] === 0xA3; // WebM / Matroska
     case '.ogg': return at(0, 'OggS');
     case '.mov': return ['ftyp', 'moov', 'mdat', 'wide', 'free', 'skip', 'pnot'].some(x => at(4, x));
     default: return false;
   }
+}
+// A video: write it to disk as it arrives (up to MAX_VIDEO), check its first bytes, then keep it
+function saveVideo(req, res, ext) {
+  return new Promise((done) => {
+    const day = now().slice(0, 10);
+    fs.mkdirSync(path.join(UPLOAD_DIR, day), { recursive: true });
+    const name = `${day}/${crypto.randomBytes(16).toString('hex')}${ext}`;
+    const full = path.join(UPLOAD_DIR, name), tmp = full + '.part';
+    const out = fs.createWriteStream(tmp);
+    let n = 0, head = Buffer.alloc(0), failed = false;
+    const fail = (code, error) => { if (failed) return; failed = true; out.destroy(); fs.rm(tmp, { force: true }, () => {}); if (!res.headersSent) send(res, code, { error }); req.destroy(); done(); };
+    req.on('data', (c) => {
+      n += c.length;
+      if (n > MAX_VIDEO) return fail(413, 'too_large');
+      if (head.length < 16) head = Buffer.concat([head, c.subarray(0, 16)]);
+      if (!out.write(c)) { req.pause(); out.once('drain', () => req.resume()); }
+    });
+    req.on('error', () => fail(400, 'bad_request'));
+    req.on('aborted', () => fail(400, 'bad_request'));
+    req.on('end', () => {
+      if (failed) return;
+      if (!fileLooksLike(ext, head)) return fail(415, 'unsupported_type');
+      out.end(() => fs.rename(tmp, full, (e) => { if (e) return fail(500, 'server_error'); send(res, 200, { file: name }); done(); }));
+    });
+  });
 }
 // ---------- Excel / CSV shopping lists ----------
 const IMPORT_MAX = 500; // rows in one file
 const safeLink = (u) => { const s = String(u || '').trim().slice(0, 1000); return /^https?:\/\/\S+$/i.test(s) ? s : null; };
 // Only a picture this app saved itself (no paths from elsewhere)
 const ownUpload = (f) => { const s = String(f || ''); return /^\d{4}-\d{2}-\d{2}\/[0-9a-f]{32}\.(jpg|png|webp|gif)$/.test(s) && fs.existsSync(path.join(UPLOAD_DIR, s)) ? s : null; };
+// A photo or video that was uploaded to this app (for the product's photo/video list)
+const ownMedia = (f) => { const s = String(f || ''); return /^\d{4}-\d{2}-\d{2}\/[0-9a-f]{32}\.(jpg|png|webp|gif|heic|mp4|mov|webm)$/.test(s) && fs.existsSync(path.join(UPLOAD_DIR, s)) ? s : null; };
+const MEDIA_MAX = 40;
+const mediaOf = (item) => { try { const v = JSON.parse(item.media || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } };
+const cleanMedia = (list, skip) => [...new Set((Array.isArray(list) ? list : []).map(ownMedia).filter(f => f && f !== skip))].slice(0, MEDIA_MAX);
 async function mapLimit(list, n, fn) {
   const out = new Array(list.length); let i = 0;
   await Promise.all(Array.from({ length: Math.min(n, list.length) }, async () => { while (i < list.length) { const k = i++; out[k] = await fn(list[k]); } }));
@@ -757,8 +791,8 @@ async function fetchImage(u) {
   } catch { return Buffer.alloc(0); }
 }
 
-const EXT = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif', 'image/heic': '.heic', 'video/mp4': '.mp4', 'video/quicktime': '.mov', 'application/pdf': '.pdf', 'audio/webm': '.weba', 'audio/ogg': '.ogg', 'audio/mp4': '.m4a', 'audio/x-m4a': '.m4a', 'audio/aac': '.m4a' };
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.heic': 'image/heic', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.pdf': 'application/pdf', '.weba': 'audio/webm', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4' };
+const EXT = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif', 'image/heic': '.heic', 'video/mp4': '.mp4', 'video/quicktime': '.mov', 'video/webm': '.webm', 'application/pdf': '.pdf', 'audio/webm': '.weba', 'audio/ogg': '.ogg', 'audio/mp4': '.m4a', 'audio/x-m4a': '.m4a', 'audio/aac': '.m4a' };
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.heic': 'image/heic', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.pdf': 'application/pdf', '.weba': 'audio/webm', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4' };
 
 // Phones keep a copy and only ask "has it changed?" (304, no body) instead of downloading again
 function serveFile(res, file, cache = 'no-cache', req = null) {
@@ -767,6 +801,16 @@ function serveFile(res, file, cache = 'no-cache', req = null) {
     const etag = `W/"${st.size.toString(36)}-${Math.floor(st.mtimeMs).toString(36)}"`;
     const head = { 'content-type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream', 'cache-control': cache, etag, 'last-modified': st.mtime.toUTCString(), 'x-content-type-options': 'nosniff' };
     if (req && req.headers['if-none-match'] === etag) { res.writeHead(304, head); return res.end(); }
+    head['accept-ranges'] = 'bytes';
+    // Phones (iPhone above all) only play a video when they can ask for parts of it
+    const rg = req && /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+    if (rg && (rg[1] || rg[2])) {
+      let start = rg[1] ? Number(rg[1]) : Math.max(0, st.size - Number(rg[2]));
+      let end = rg[1] && rg[2] ? Math.min(Number(rg[2]), st.size - 1) : st.size - 1;
+      if (start >= st.size || start > end) { res.writeHead(416, { 'content-range': `bytes */${st.size}` }); return res.end(); }
+      res.writeHead(206, { ...head, 'content-range': `bytes ${start}-${end}/${st.size}`, 'content-length': end - start + 1 });
+      return fs.createReadStream(file, { start, end }).pipe(res);
+    }
     res.writeHead(200, { ...head, 'content-length': st.size });
     fs.createReadStream(file).pipe(res);
   });
@@ -891,6 +935,7 @@ async function api(req, res, url, user) {
     const type = (req.headers['content-type'] || '').split(';')[0].trim();
     const ext = EXT[type];
     if (!ext) return send(res, 415, { error: 'unsupported_type' });
+    if (/^video\//.test(type)) return saveVideo(req, res, ext);
     const buf = await readBody(req, MAX_UPLOAD);
     if (!fileLooksLike(ext, buf)) return send(res, 415, { error: 'unsupported_type' });
     const day = now().slice(0, 10);
@@ -1007,7 +1052,8 @@ async function api(req, res, url, user) {
     if (b.new_item && role === 'owner') {
       // A photo or product name from Dr. Mahmoud becomes a new tracked item, sent to one or more agents
       const to = pickAgents(b.agent_ids, here);
-      const info = run('INSERT INTO items(title,qty,image,link,created_at,updated_at) VALUES(?,?,?,?,?,?)', String(b.title || b.body || 'Product').slice(0, 120), Number(b.qty) || 1, b.file || null, b.link || null, now(), now());
+      const extra = cleanMedia(b.media, b.file);
+      const info = run('INSERT INTO items(title,qty,image,media,link,created_at,updated_at) VALUES(?,?,?,?,?,?,?)', String(b.title || b.body || 'Product').slice(0, 120), Number(b.qty) || 1, b.file || null, extra.length ? JSON.stringify(extra) : null, b.link || null, now(), now());
       itemId = Number(info.lastInsertRowid);
       invite(itemId, to);
       const title = b.title || b.body || '';
@@ -1059,6 +1105,32 @@ async function api(req, res, url, user) {
       return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id), user));
     }
   }
+  // More photos and videos of the product: Dr. Mahmoud adds several at once, or removes one
+  if ((r = /^\/api\/items\/(\d+)\/media$/.exec(p)) && m === 'POST' && role === 'owner') {
+    const id = Number(r[1]);
+    const item = q1('SELECT * FROM items WHERE id=?', id);
+    if (!item) return send(res, 404, { error: 'not_found' });
+    const b = await json(req);
+    let list = mediaOf(item);
+    const add = cleanMedia(b.add, item.image).filter(f => !list.includes(f));
+    if (b.remove) list = list.filter(f => f !== b.remove);
+    if (add.length && list.length + add.length > MEDIA_MAX) return send(res, 400, { error: 'too_many' });
+    list = list.concat(add);
+    run('UPDATE items SET media=?, updated_at=? WHERE id=?', list.length ? JSON.stringify(list) : null, now(), id);
+    // If there was no main photo yet, the first new photo becomes it
+    if (!item.image) { const pic = list.find(f => /\.(jpg|png|webp|gif)$/.test(f)); if (pic) run('UPDATE items SET image=?, media=? WHERE id=?', pic, JSON.stringify(list.filter(f => f !== pic)), id); }
+    if (add.length) {
+      const vids = add.filter(f => /\.(mp4|mov|webm)$/.test(f)).length, pics = add.length - vids;
+      const en = [pics ? `${pics} photo${pics > 1 ? 's' : ''}` : '', vids ? `${vids} video${vids > 1 ? 's' : ''}` : ''].filter(Boolean).join(' and ');
+      const ar = [pics ? `${pics} صورة` : '', vids ? `${vids} فيديو` : ''].filter(Boolean).join(' و');
+      const zh = [pics ? `${pics} 张图片` : '', vids ? `${vids} 个视频` : ''].filter(Boolean).join('和');
+      sysMsg(`#${id} ${item.title}: Dr. Mahmoud added ${en} of the product. Open the item to see them.`, id,
+        `#${id}: ضفت ${ar} للمنتج`, null, `#${id} ${item.title}：Mahmoud 医生添加了 ${zh}，请打开该商品查看。`);
+      const agents = item.agent_id ? [item.agent_id] : invitedOf(id);
+      for (const a of agents) notify(a, `📷 #${id} ${item.title}: ${en} added`, id);
+    }
+    return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id), user));
+  }
   // Dr. Mahmoud replaces (or removes) the product photo with a clearer one; the old one leaves the item page
   if ((r = /^\/api\/items\/(\d+)\/image$/.exec(p)) && m === 'POST' && role === 'owner') {
     const id = Number(r[1]);
@@ -1068,9 +1140,20 @@ async function api(req, res, url, user) {
     const file = b.file == null ? null : ownUpload(b.file);
     if (b.file != null && !file) return send(res, 400, { error: 'bad_file' });
     if (file === item.image) return send(res, 200, itemView(item, user));
+    const media = mediaOf(item);
+    if (file && media.includes(file)) {
+      // One of the product's own photos becomes the main one: the old main photo stays in the list in its place
+      const list = media.map(f => f === file ? item.image : f).filter(Boolean);
+      run('UPDATE items SET image=?, media=?, updated_at=? WHERE id=?', file, JSON.stringify(list), now(), id);
+      return send(res, 200, itemView(q1('SELECT * FROM items WHERE id=?', id), user));
+    }
     const old = oldImages(item).filter(f => f !== file);
     if (item.image && !old.includes(item.image)) old.push(item.image);
     run('UPDATE items SET image=?, image_old=?, updated_at=? WHERE id=?', file, JSON.stringify(old.slice(-50)), now(), id);
+    if (!file) { // the main photo was removed: the next photo of the product takes its place
+      const pic = media.find(f => /\.(jpg|png|webp|gif)$/.test(f));
+      if (pic) run('UPDATE items SET image=?, media=? WHERE id=?', pic, JSON.stringify(media.filter(f => f !== pic)), id);
+    }
     if (file) {
       sysMsg(`#${id} ${item.title}: Dr. Mahmoud changed the product photo. Please use the new photo (open the item).`, id,
         `#${id}: غيّرت صورة المنتج`, null, `#${id} ${item.title}：Mahmoud 医生更换了产品图片，请以新图片为准（打开该商品查看）。`);
