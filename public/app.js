@@ -241,6 +241,23 @@ function notifyCard() {
     Notification.permission === 'denied' ? null : h('button', { class: 'btn small primary', onclick: enableNotifications }, T.notifOn));
 }
 
+// WeChat notifications (PushPlus): the agent's phone in China gets a WeChat message for each new request and chat
+function wechatCard() {
+  if (ME.wechat) return h('div', { class: 'good row between' }, h('span', {}, '💬 ' + T.wxOn),
+    h('button', { class: 'btn small', onclick: async () => { await api('/api/me/wechat', { method: 'POST', body: { token: '' } }); ME.wechat = false; render(); } }, T.wxOff));
+  const inp = h('input', { placeholder: 'token', autocomplete: 'off', style: 'direction:ltr' });
+  const btn = h('button', { class: 'btn primary', onclick: async () => {
+    btn.disabled = true;
+    try { await api('/api/me/wechat', { method: 'POST', body: { token: inp.value } }); ME.wechat = true; toast(T.wxSaved); render(); }
+    catch (e) { alertBox(T.wxFail + (e.data && e.data.msg ? ' (' + e.data.msg + ')' : '')); }
+    btn.disabled = false;
+  }, style: 'white-space:nowrap' }, T.wxSave);
+  return h('div', { class: 'card', style: 'border:2px solid #07c160' }, h('b', {}, '💬 ' + T.wxTitle),
+    h('div', {}, T.wxStep1, ' ', h('a', { href: 'https://www.pushplus.plus/', target: '_blank', rel: 'noopener', style: 'direction:ltr' }, 'www.pushplus.plus')),
+    h('div', {}, T.wxStep2), h('div', {}, T.wxStep3),
+    h('div', { class: 'row', style: 'gap:8px;margin-top:6px' }, inp, btn));
+}
+
 function shell(title, sub, body, extra) {
   T = langT();
   document.documentElement.lang = LANG() === 'zh' ? 'zh-CN' : LANG();
@@ -1059,6 +1076,7 @@ async function renderTasks() {
   if (notes.some(n => !n.read)) api('/api/notifications/read', { method: 'POST' }).then(() => { ALERT.unread = 0; paintBadges(); }).catch(() => {});
   const bal = await balanceStrip(null, () => renderTasks());
   shell(T.tabs.tasks, todo.length + ' items need action', [
+    wechatCard(),
     notifyCard(),
     bal,
     todo.length ? todo.map(i => h('a', { href: '#/items/' + i.id, class: 'card', style: 'text-decoration:none;color:inherit' },
@@ -1287,7 +1305,7 @@ function agentsCard() {
   };
   return h('div', { class: 'card' }, h('b', {}, T.agents),
     (ME.agents || []).map(a => h('div', { class: 'row between', style: 'gap:8px;' + (a.active ? '' : 'opacity:.55') },
-      h('div', { class: 'grow' }, h('b', {}, presenceDot(presenceText(a.last_seen).on), ' ', a.name), h('div', { class: 'muted' }, T.commission + ' ' + fmtPct(a.commission) + '%' + (a.active ? '' : ' · ' + T.inactive)), h('div', { class: 'muted' }, presenceText(a.last_seen).text)),
+      h('div', { class: 'grow' }, h('b', {}, presenceDot(presenceText(a.last_seen).on), ' ', a.name), h('div', { class: 'muted' }, T.commission + ' ' + fmtPct(a.commission) + '%' + (a.active ? '' : ' · ' + T.inactive) + ' · ' + (a.wechat ? T.wxAgentOn : T.wxAgentOff)), h('div', { class: 'muted' }, presenceText(a.last_seen).text)),
       h('button', { class: 'btn small', onclick: () => dialog(a) }, T.edit),
       h('button', { class: 'btn small', onclick: async () => { try { await api('/api/agents/' + a.id, { method: 'PATCH', body: { active: !a.active } }); reload(); } catch (e) { alertBox(T.agentErr[e.message] || e.message); } } }, a.active ? T.stop : T.activate))),
     h('button', { class: 'btn primary', onclick: () => dialog(null) }, '+ ' + T.addAgent));

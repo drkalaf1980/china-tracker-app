@@ -56,7 +56,7 @@ if (/role TEXT UNIQUE/.test((q1sql("SELECT sql FROM sqlite_master WHERE name='us
     DROP TABLE users; ALTER TABLE users_v2 RENAME TO users; COMMIT;`);
 }
 // Columns added after the first release
-for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTEGER'], ['ledger', 'agent_id INTEGER'], ['quotes', 'agent_id INTEGER'], ['notifications', 'user_id INTEGER'], ['users', 'last_seen TEXT'], ['users', 'pin_weak INTEGER'], ['users', 'lang TEXT'], ['ledger', 'pay_kind TEXT'], ['ledger', 'status TEXT'], ['ledger', 'confirmed_at TEXT'], ['items', 'pay_due TEXT'], ['messages', 'body_zh TEXT'], ['quotes', 'specs_zh TEXT'], ['items', 'spec_request_zh TEXT'], ['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT'], ...['contact_name', 'phone', 'wechat', 'email', 'address', 'bank_name', 'bank_account', 'account_name', 'alipay', 'products', 'notes', 'status', 'source', 'submitted_ip', 'approved_at'].map(c => ['suppliers', c + ' TEXT']), ['suppliers', 'invite_id INTEGER'], ['suppliers', 'product_title TEXT'], ...['delivered_at', 'read_at', 'edited_at', 'updated_at', 'body_orig'].map(c => ['messages', c + ' TEXT'])]) {
+for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTEGER'], ['ledger', 'agent_id INTEGER'], ['quotes', 'agent_id INTEGER'], ['notifications', 'user_id INTEGER'], ['users', 'last_seen TEXT'], ['users', 'pin_weak INTEGER'], ['users', 'lang TEXT'], ['users', 'wx_token TEXT'], ['ledger', 'pay_kind TEXT'], ['ledger', 'status TEXT'], ['ledger', 'confirmed_at TEXT'], ['items', 'pay_due TEXT'], ['messages', 'body_zh TEXT'], ['quotes', 'specs_zh TEXT'], ['items', 'spec_request_zh TEXT'], ['messages', 'body_en TEXT'], ['messages', 'body_ar TEXT'], ['items', 'spec_request TEXT'], ['items', 'quote_requested_at TEXT'], ['items', 'spec_request_en TEXT'], ...['contact_name', 'phone', 'wechat', 'email', 'address', 'bank_name', 'bank_account', 'account_name', 'alipay', 'products', 'notes', 'status', 'source', 'submitted_ip', 'approved_at'].map(c => ['suppliers', c + ' TEXT']), ['suppliers', 'invite_id INTEGER'], ['suppliers', 'product_title TEXT'], ...['delivered_at', 'read_at', 'edited_at', 'updated_at', 'body_orig'].map(c => ['messages', c + ' TEXT'])]) {
   try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${c}`); } catch { /* already there */ }
 }
 // Product photos Dr. Mahmoud replaced (JSON list), so they stop showing on the item page
@@ -473,10 +473,31 @@ function notify(userId, text, item_id = null) {
 let VAPID = null;
 const vapid = () => VAPID || (VAPID = webpush.vapidKeys(getSetting, setSetting));
 const pushSubject = () => 'mailto:admin@' + (process.env.PUSH_DOMAIN || (() => { try { return fs.readFileSync('/etc/china-tracker.domain', 'utf8').trim(); } catch { return 'localhost'; } })());
-function pushTo(userId, data) {
+// WeChat notifications through PushPlus (pushplus.plus): browser push does not work inside WeChat
+// or on most phones in China (no Google services), so agents get a WeChat message instead.
+const appDomain = () => process.env.PUSH_DOMAIN || (() => { try { return fs.readFileSync('/etc/china-tracker.domain', 'utf8').trim(); } catch { return ''; } })();
+const WX_LAST = new Map();
+async function wechatSend(token, title, body, url) {
+  const link = appDomain() ? `https://${appDomain()}/${url || ''}` : '';
+  const esc = (x) => String(x).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const content = `<p style="font-size:16px">${esc(body).replace(/\n/g, '<br>')}</p>` + (link ? `<p><a href="${esc(link)}">👉 打开 / Open</a></p>` : '');
+  try {
+    const r = await fetch('https://www.pushplus.plus/send', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token, title: String(title).slice(0, 90), content, template: 'html', channel: 'wechat' }), signal: AbortSignal.timeout(15000) });
+    const j = await r.json().catch(() => ({}));
+    if (j.code !== 200) console.error('[wechat]', r.status, j.code, j.msg);
+    return { ok: j.code === 200, msg: j.msg || String(r.status) };
+  } catch (e) { console.error('[wechat]', e.message); return { ok: false, msg: e.message }; }
+}
+function pushTo(userId, data, opts = {}) {
   const subs = q('SELECT * FROM push_subs WHERE user_id=?', userId);
+  const u = q1('SELECT role,lang,wx_token FROM users WHERE id=?', userId) || {};
+  if (u.wx_token) {
+    // Chat: at most one WeChat message per 3 minutes per person, to stay inside the free daily limit
+    const quiet = opts.chat && Date.now() - (WX_LAST.get(userId) || 0) < 180000;
+    if (!quiet) { WX_LAST.set(userId, Date.now()); wechatSend(u.wx_token, (u.role === 'owner' ? 'متابعة الشحن: ' : '采购跟踪: ') + data.body, data.body, data.url); }
+  }
   if (!subs.length) return Promise.resolve([]);
-  const u = q1('SELECT role,lang FROM users WHERE id=?', userId) || {};
   const title = u.role === 'owner' ? 'متابعة الشحن' : (u.lang === 'en' ? 'China Tracker' : '采购跟踪');
   return Promise.all(subs.map(s => webpush.sendOne(s, { title, ...data }, vapid(), pushSubject()).then(st => {
     if (st === 404 || st === 410) run('DELETE FROM push_subs WHERE id=?', s.id); // the phone unsubscribed
@@ -496,7 +517,7 @@ function pushChat(fromUser, toId, msg) {
   const what = msg.kind === 'voice' ? (to.role === 'owner' ? '🎤 رسالة صوتية' : zh ? '🎤 语音消息' : '🎤 Voice message')
     : msg.kind === 'image' ? (to.role === 'owner' ? '📷 صورة' : zh ? '📷 图片' : '📷 Photo')
     : to.role === 'owner' ? String(msg.body || '').slice(0, 140) : (zh ? '新消息' : 'New message') + (/[\u0600-\u06ff]/.test(msg.body || '') ? '' : ': ' + String(msg.body || '').slice(0, 140));
-  pushTo(toId, { body: '💬 ' + (fromUser.role === 'owner' ? (to.role === 'agent' ? 'Dr. Mahmoud' : '') : fromUser.name) + ': ' + what, url: msg.item_id ? '#/items/' + msg.item_id : '#/chat', tag: 'ct-chat' + (fromUser.id) });
+  pushTo(toId, { body: '💬 ' + (fromUser.role === 'owner' ? (to.role === 'agent' ? 'Dr. Mahmoud' : '') : fromUser.name) + ': ' + what, url: msg.item_id ? '#/items/' + msg.item_id : '#/chat', tag: 'ct-chat' + (fromUser.id) }, { chat: true });
 }
 const notifyOwner = (text, item_id = null) => notify(OWNER_ID(), text, item_id);
 
@@ -851,12 +872,21 @@ async function api(req, res, url, user) {
   }
   const pubUser = { id: user.id, role, name: user.name, pin_weak: !!user.pin_weak, lang: user.lang || (role === 'agent' ? 'zh' : 'ar') };
 
-  if (p === '/api/me') return send(res, 200, { ...pubUser, dev: isDevId(cookies(req).dev) ? cookies(req).dev : undefined, ai: ai.enabled,
+  if (p === '/api/me') return send(res, 200, { ...pubUser, wechat: !!(q1('SELECT wx_token FROM users WHERE id=?', user.id) || {}).wx_token, dev: isDevId(cookies(req).dev) ? cookies(req).dev : undefined, ai: ai.enabled,
     pending_devices: role === 'owner' ? q1("SELECT COUNT(*) n FROM devices WHERE status='pending'").n : undefined, commission: role === 'agent' ? commissionFor(user.id) : undefined,
-    agents: role === 'owner' ? agentList().map(a => ({ ...a, commission: commissionFor(a.id) })) : undefined,
+    agents: role === 'owner' ? agentList().map(a => ({ ...a, commission: commissionFor(a.id), wechat: !!(q1('SELECT wx_token FROM users WHERE id=?', a.id) || {}).wx_token })) : undefined,
     settings: { commission: defaultCommission(), egp_per_rmb: Number(getSetting('egp_per_rmb')) } });
 
   // ---- change my own PIN ----
+  if (p === '/api/me/wechat' && m === 'POST') { // save the PushPlus token and send a test message to WeChat
+    const t = String((await json(req)).token || '').trim();
+    if (!t) { run('UPDATE users SET wx_token=NULL WHERE id=?', user.id); return send(res, 200, { ok: true, off: true }); }
+    if (!/^[A-Za-z0-9_-]{16,64}$/.test(t)) return send(res, 400, { error: 'bad_token' });
+    const r = await wechatSend(t, role === 'owner' ? '✅ إشعارات ويتشات شغالة' : '✅ 微信通知已开启', role === 'owner' ? '✅ إشعارات ويتشات شغالة' : '✅ 微信通知已开启 / WeChat notifications are on', '');
+    if (!r.ok) return send(res, 400, { error: 'wechat_failed', msg: r.msg });
+    run('UPDATE users SET wx_token=? WHERE id=?', t, user.id);
+    return send(res, 200, { ok: true });
+  }
   if (p === '/api/me/lang' && m === 'POST') { // an agent picks Chinese or English for the app
     const { lang } = await json(req);
     if (role !== 'agent' || !['zh', 'en'].includes(lang)) return send(res, 400, { error: 'bad_lang' });
