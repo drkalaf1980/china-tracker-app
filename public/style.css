@@ -110,3 +110,4 @@ mark{background:#FFE066;color:inherit;border-radius:3px;padding:0 1px}
 .vthumb{position:relative;display:inline-block;overflow:hidden;background:#111}.vthumb video{width:100%;height:100%;object-fit:cover;display:block;pointer-events:none}.vthumb b{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#fff;font-size:20px;text-shadow:0 1px 4px #000;pointer-events:none}
 .phstage{position:relative}.phstage video.phbig{background:#000}.phnav{position:absolute;top:40%;direction:ltr;transform:translateY(-50%);width:40px;height:40px;border-radius:50%;border:0;background:rgba(0,0,0,.45);color:#fff;font-size:26px;line-height:38px;padding:0;cursor:pointer}.phnav.l{left:8px}.phnav.r{right:8px}
 .chatvid{max-width:100%;max-height:320px;border-radius:10px;background:#000;display:block}
+.dayrow{display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%;margin-top:6px}
