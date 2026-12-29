@@ -1253,10 +1253,49 @@ async function renderLedger() {
 }
 
 // ---------- report (owner) ----------
+const dayLabel = (day, today) => {
+  const ago = Math.round((Date.parse(today) - Date.parse(day)) / 86400000);
+  return ago === 0 ? T.today : ago === 1 ? T.yesterday : new Date(day + 'T12:00:00Z').toLocaleDateString('ar-EG', { timeZone: 'UTC', weekday: 'long', day: 'numeric', month: 'long' });
+};
+const noteRows = (notes) => notes.map(n => h('div', { class: n.read ? 'muted' : 'unread', style: 'white-space:pre-wrap' }, new Date(n.created_at).toLocaleTimeString('ar-EG', { timeStyle: 'short' }) + ' · ' + n.text));
+// Older days stay closed; a day's notes are only loaded when it is tapped
+function previousDays(days, today) {
+  const list = h('div', { style: 'display:none' });
+  const PAGE = 14;
+  let shown = 0;
+  const more = h('button', { class: 'btn small', onclick: () => addDays() }, T.olderDays);
+  const addDays = () => {
+    for (const d of days.slice(shown, shown + PAGE)) {
+      const body = h('div', { style: 'display:none;padding:4px 0 8px' });
+      let loaded = false;
+      const btn = h('button', { class: 'btn dayrow', 'aria-expanded': 'false', onclick: async () => {
+        const open = body.style.display === 'none';
+        body.style.display = open ? '' : 'none';
+        btn.setAttribute('aria-expanded', String(open));
+        if (!open || loaded) return;
+        loaded = true;
+        body.replaceChildren(h('div', { class: 'muted' }, '…'));
+        try { body.replaceChildren(...noteRows(await api('/api/notifications?day=' + d.day))); }
+        catch (e) { loaded = false; body.replaceChildren(h('div', { class: 'err' }, e.message)); }
+      } }, h('span', {}, dayLabel(d.day, today)), h('span', { class: d.unread ? 'unread' : 'muted' }, d.unread ? fmt(d.unread) + ' ' + T.newNotes : fmt(d.count)));
+      list.insertBefore(h('div', {}, btn, body), more);
+    }
+    shown += PAGE;
+    if (shown >= days.length) more.remove();
+  };
+  list.append(more); addDays();
+  const toggle = h('button', { class: 'btn', 'aria-expanded': 'false', onclick: () => {
+    const open = list.style.display === 'none';
+    list.style.display = open ? '' : 'none';
+    toggle.setAttribute('aria-expanded', String(open));
+  } }, '📅 ' + T.previousDays);
+  return h('div', {}, toggle, list);
+}
 async function renderReport() {
   const R = await api('/api/report');
-  const notes = await api('/api/notifications');
-  if (notes.some(n => !n.read)) api('/api/notifications/read', { method: 'POST' }).then(() => { ALERT.unread = 0; paintBadges(); }).catch(() => {});
+  const N = await api('/api/notifications/days');
+  const latest = N.days.length ? await api('/api/notifications?day=' + N.days[0].day) : [];
+  if (N.days.some(d => d.unread)) api('/api/notifications/read', { method: 'POST' }).then(() => { ALERT.unread = 0; paintBadges(); }).catch(() => {});
   const rate = h('input', { id: 'r-rate', type: 'number', step: 'any', value: ME.settings.egp_per_rmb || '' });
   shell(T.tabs.report, T.week, [
     notifyCard(),
@@ -1266,7 +1305,9 @@ async function renderReport() {
       h('div', {}, h('div', { class: 'muted' }, T.weekSpent), h('b', { style: 'font-size:20px' }, fmt(R.spent_week_rmb) + ' ¥')),
       h('div', {}, h('div', { class: 'muted' }, T.commission), h('b', { style: 'font-size:20px' }, fmt(R.commission_week_rmb) + ' ¥'))),
     R.attention.length ? h('div', { class: 'alert' }, h('b', {}, T.attention), R.attention.map(a => h('div', {}, h('a', { href: '#/items/' + a.id }, '#' + a.id + ' ' + a.title), ': ' + a.missing.map(k => T.need[k]).join('، ')))) : null,
-    h('div', { class: 'card' }, h('b', {}, T.notifications), notes.slice(0, 20).map(n => h('div', { class: n.read ? 'muted' : 'unread', style: 'white-space:pre-wrap' }, when(n.created_at) + ' · ' + n.text)),
+    h('div', { class: 'card' }, h('b', {}, T.notifications + (N.days.length ? ' · ' + dayLabel(N.days[0].day, N.today) : '')),
+      N.days.length ? noteRows(latest) : h('div', { class: 'muted' }, T.empty),
+      N.days.length > 1 ? previousDays(N.days.slice(1), N.today) : null,
       h('button', { class: 'btn', onclick: async () => { await api('/api/reminders/run', { method: 'POST' }); renderReport(); } }, T.runReminders)),
     R.per_agent.length > 1 ? h('div', { class: 'card' }, h('b', {}, T.perAgent),
       h('div', { class: 'cmp' }, h('table', {}, h('thead', {}, h('tr', {}, [T.agent, T.openOrders, T.offersN, T.approvedN, T.spent, T.score].map(x => h('th', {}, x)))),

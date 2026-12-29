@@ -614,6 +614,8 @@ function remindAgent(ag) {
   if (agentLines.length) sysMsg('Daily reminder:\n' + agentLines.map(l => '• ' + l).join('\n'), null, 'تذكير يومي أُرسل للوكيل:\n' + ownerLines.map(l => '• ' + l).join('\n'), ag.id);
   return { agentLines, ownerLines };
 }
+const dayFmt = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' });
+const localDay = (iso) => dayFmt.format(new Date(iso)); // YYYY-MM-DD in the app's time zone
 function localDateHour() {
   const f = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hour12: false });
   const p = Object.fromEntries(f.formatToParts(new Date()).map(x => [x.type, x.value]));
@@ -1468,6 +1470,22 @@ async function api(req, res, url, user) {
   if (p === '/api/push/test' && m === 'POST') {
     const st = await pushTo(user.id, { body: user.role === 'owner' ? '✅ الإشعارات شغالة' : (user.lang === 'en' ? '✅ Notifications work' : '✅ 通知正常'), url: '', tag: 'ct-test' });
     return send(res, 200, { sent: st.filter(x => x >= 200 && x < 300).length, total: st.length, statuses: st });
+  }
+  // The report shows one day at a time: the list of days first, then the notes of the day that is opened
+  if (p === '/api/notifications/days' && m === 'GET') {
+    const days = new Map();
+    for (const n of q('SELECT created_at,read FROM notifications WHERE user_id=? ORDER BY created_at DESC, id DESC', user.id)) {
+      const k = localDay(n.created_at), d = days.get(k) || { day: k, count: 0, unread: 0 };
+      d.count++; if (!n.read) d.unread++;
+      days.set(k, d);
+    }
+    return send(res, 200, { today: localDateHour().date, days: [...days.values()] });
+  }
+  if (p === '/api/notifications' && m === 'GET' && url.searchParams.has('day')) {
+    const day = url.searchParams.get('day'), t = /^\d{4}-\d{2}-\d{2}$/.test(day) ? Date.parse(day) : NaN;
+    if (Number.isNaN(t)) return send(res, 400, { error: 'bad_day' });
+    const near = (n) => new Date(t + n * 86400000).toISOString();
+    return send(res, 200, q('SELECT * FROM notifications WHERE user_id=? AND created_at>=? AND created_at<? ORDER BY id DESC', user.id, near(-1), near(2)).filter(n => localDay(n.created_at) === day));
   }
   if (p === '/api/notifications' && m === 'GET') return send(res, 200, q('SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 100', user.id));
   if (p === '/api/notifications/read' && m === 'POST') { run('UPDATE notifications SET read=1 WHERE user_id=?', user.id); return send(res, 200, {}); }
