@@ -15,7 +15,6 @@ const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const REMINDER_HOUR = Number(process.env.REMINDER_HOUR || 9); // local hour in TZ below
 const TZ = process.env.APP_TZ || 'Africa/Cairo';
-const STALL_DAYS = Number(process.env.STALL_DAYS || 2);
 const MAX_UPLOAD = 25 * 1024 * 1024;
 const MAX_VIDEO = 200 * 1024 * 1024; // videos go straight to disk, never held in memory
 
@@ -63,6 +62,11 @@ for (const [t, c] of [['items', 'agent_id INTEGER'], ['messages', 'agent_id INTE
 try { db.exec('ALTER TABLE items ADD COLUMN image_old TEXT'); } catch { /* already there */ }
 // More photos and videos of the product, after the main photo (JSON list, in order)
 try { db.exec('ALTER TABLE items ADD COLUMN media TEXT'); } catch { /* already there */ }
+// Orders now have three stages: requested, bought, arrived. Orders in a removed stage move to the nearest
+// one that is already true for them; status_old keeps the stage they were in, and all stage dates stay.
+try { db.exec('ALTER TABLE items ADD COLUMN status_old TEXT'); } catch { /* already there */ }
+db.exec(`UPDATE items SET status_old=status, status=CASE status WHEN 'rated' THEN 'arrived' ELSE 'bought' END
+  WHERE status IN ('domestic','warehouse','photos','qc_ok','shipped','rated')`);
 const now = () => new Date().toISOString();
 const q = (sql, ...a) => db.prepare(sql).all(...a);
 const q1 = (sql, ...a) => db.prepare(sql).get(...a);
@@ -335,8 +339,8 @@ async function publicInvite(req, res, url) {
 }
 
 // ---------- workflow ----------
-const FLOW = ['requested', 'bought', 'domestic', 'warehouse', 'photos', 'qc_ok', 'shipped', 'arrived', 'rated'];
-const STAMP = { bought: 'bought_at', domestic: 'domestic_at', warehouse: 'warehouse_at', photos: 'photos_at', qc_ok: 'qc_at', shipped: 'shipped_at', arrived: 'arrived_at', rated: 'rated_at' };
+const FLOW = ['requested', 'bought', 'arrived'];
+const STAMP = { bought: 'bought_at', arrived: 'arrived_at' };
 const DIRECT = ['wechat_pay', 'alipay_direct', 'bank_direct'];
 
 function proofsOf(id) { return q('SELECT * FROM proofs WHERE item_id=? ORDER BY id', id); }
@@ -381,10 +385,7 @@ function missing(item, proofs = proofsOf(item.id), quotes = quotesOf(item.id)) {
     if (!has(proofs, 'payment')) m.push('payment');
     if (DIRECT.includes(item.payment_method) && !has(proofs, 'supplier_card')) m.push('supplier_card');
     if (item.unit_price_rmb == null) m.push('price');
-    if (!item.tracking_no && at < FLOW.indexOf('warehouse')) m.push('tracking_no');
   }
-  if (item.status === 'warehouse' && !has(proofs, 'warehouse_photo')) m.push('warehouse_photo');
-  if (item.status === 'photos' && !has(proofs, 'qc_media')) m.push('qc_media');
   return m;
 }
 
@@ -399,10 +400,6 @@ function gate(item, to, proofs) {
     if (DIRECT.includes(item.payment_method) && !has(proofs, 'supplier_card')) need.push('supplier_card');
     if (item.unit_price_rmb == null) need.push('price');
   }
-  if (to === 'domestic' && !item.tracking_no) need.push('tracking_no');
-  if (to === 'photos' && !has(proofs, 'warehouse_photo')) need.push('warehouse_photo');
-  if (to === 'qc_ok' && !has(proofs, 'qc_media')) need.push('qc_media');
-  if (to === 'rated' && !item.rating) need.push('rating');
   return need;
 }
 
@@ -564,7 +561,7 @@ function syncItemMoney(itemId) {
 // ---------- daily reminders ----------
 const LABEL_EN = { quote: 'specifications and price offer', approved_quote: "Dr. Mahmoud's approval of an offer", supplier: 'supplier details', store_link: 'supplier store link', payment: 'order page or payment receipt', supplier_card: "supplier's shop page / business card (direct transfer)", price: 'unit price', tracking_no: 'domestic tracking number', warehouse_photo: 'warehouse photos', qc_media: 'photos/video from all sides before shipping' };
 const LABEL_AR = { quote: 'المواصفات وعرض السعر', approved_quote: 'موافقتك على عرض', supplier: 'بيانات المورد', store_link: 'لينك محل المورد', payment: 'إيصال الدفع', supplier_card: 'كارت المورد', price: 'السعر', tracking_no: 'رقم الشحنة المحلية', warehouse_photo: 'صور المخزن', qc_media: 'صور/فيديو فحص الجودة' };
-const STATUS_AR = { requested: 'لم يُشترَ', bought: 'اشتُري', domestic: 'بدأ الشحن المحلي', warehouse: 'وصل المخزن', photos: 'الصور مرفوعة', qc_ok: 'الجودة سليمة', shipped: 'شُحن دولياً', arrived: 'وصل لك', rated: 'تم التقييم' };
+const STATUS_AR = { requested: 'لم يُشترَ', bought: 'اشتُري', arrived: 'وصل لك' };
 const daysSince = (iso) => iso ? Math.floor((Date.now() - Date.parse(iso)) / 86400000) : 0;
 
 function runReminders() {
@@ -588,7 +585,7 @@ function runReminders() {
   return { agents: agentsReminded, owner: allOwner.length };
 }
 function remindAgent(ag) {
-  const items = q("SELECT * FROM items WHERE status NOT IN ('arrived','rated')").filter(it => canSee({ role: 'agent', id: ag.id }, it));
+  const items = q("SELECT * FROM items WHERE status!='arrived'").filter(it => canSee({ role: 'agent', id: ag.id }, it));
   const agentLines = [], ownerLines = [];
   for (const it of items) {
     const mine = quotesOf(it.id).filter(x => x.agent_id === ag.id);
@@ -603,10 +600,6 @@ function remindAgent(ag) {
       agentLines.push(`#${it.id} ${it.title}: offer approved ${daysSince(approved.decided_at || it.updated_at)} day(s) ago but not bought yet. Please buy it.`);
       ownerLines.push(`#${it.id} ${it.title}: وافقت على العرض ولسه ما اتشراش`);
     }
-    if (it.status === 'bought' && daysSince(it.bought_at) >= STALL_DAYS && !it.tracking_no) {
-      agentLines.push(`#${it.id} ${it.title}: bought ${daysSince(it.bought_at)} days ago and not shipped yet. Please add the tracking number.`);
-      ownerLines.push(`#${it.id} ${it.title}: اتشرى من ${daysSince(it.bought_at)} يوم ولسه ما اتشحنش`);
-    }
     if (waiting) ownerLines.push(`#${it.id} ${it.title}: ${waiting} عرض سعر مستني موافقتك`);
     if (it.status === 'requested' && daysSince(it.created_at) >= 1 && !waiting && !approved) {
       agentLines.push(`#${it.id} ${it.title}: new request waiting ${daysSince(it.created_at)} day(s). Please reply with an offer.`);
@@ -615,10 +608,6 @@ function remindAgent(ag) {
     if (miss.length) {
       agentLines.push(`#${it.id} ${it.title}: please upload ${miss.map(k => LABEL_EN[k]).join(', ')}.`);
       ownerLines.push(`#${it.id} ${it.title}: ناقص ${miss.map(k => LABEL_AR[k]).join('، ')}`);
-    }
-    if (it.status === 'domestic' && daysSince(it.tracking_updated_at || it.domestic_at) >= STALL_DAYS) {
-      ownerLines.push(`#${it.id} ${it.title}: الشحنة المحلية بدون تحديث منذ ${daysSince(it.tracking_updated_at || it.domestic_at)} يوم`);
-      agentLines.push(`#${it.id} ${it.title}: domestic shipment has no update for ${daysSince(it.tracking_updated_at || it.domestic_at)} days. Please check with the supplier.`);
     }
   }
   for (const l of agentLines) notify(ag.id, '⏰ ' + l, Number((/^#(\d+)/.exec(l) || [])[1]) || null);
@@ -657,7 +646,7 @@ const langOf = (userId) => ((q1('SELECT lang FROM users WHERE id=?', userId) || 
 function aiOnMessage(msgId, role, text, agentId = null, user = null) {
   if (ai.enabled && AI_PREFIX.test(text)) {
     return bg('answer', async () => {
-      const snapshot = q('SELECT * FROM items ORDER BY id DESC LIMIT 200').filter(i => !user || canSee(user, i)).map(i => itemView(i, user)).map(i => ({ agent: i.agent_name, id: i.id, title: i.title, qty: i.qty, status: i.status, missing: i.missing, supplier: i.supplier && i.supplier.name, unit_price_rmb: i.unit_price_rmb, costs: i.costs, created_at: i.created_at, bought_at: i.bought_at, warehouse_at: i.warehouse_at, rating: i.rating }));
+      const snapshot = q('SELECT * FROM items ORDER BY id DESC LIMIT 200').filter(i => !user || canSee(user, i)).map(i => itemView(i, user)).map(i => ({ agent: i.agent_name, id: i.id, title: i.title, qty: i.qty, status: i.status, missing: i.missing, supplier: i.supplier && i.supplier.name, unit_price_rmb: i.unit_price_rmb, costs: i.costs, created_at: i.created_at, bought_at: i.bought_at, arrived_at: i.arrived_at, rating: i.rating }));
       const lang = role === 'owner' ? 'ar' : 'en';
       const reply = await ai.answer(text.replace(AI_PREFIX, ''), snapshot, lang);
       if (lang === 'ar') sysMsg(reply, null, reply, agentId); else sysMsg(reply, null, null, agentId);
@@ -838,7 +827,6 @@ function serveFile(res, file, cache = 'no-cache', req = null) {
 }
 
 const num = (v) => (v === '' || v == null ? null : Number(v));
-const OWNER_ONLY = new Set(['qc_ok', 'rated']);
 
 // ---------- routes ----------
 async function api(req, res, url, user) {
@@ -1213,7 +1201,6 @@ async function api(req, res, url, user) {
     const item = q1('SELECT * FROM items WHERE id=?', id);
     if (!item || !FLOW.includes(to) || !canSee(user, item)) return send(res, 400, { error: 'bad_status' });
     if (!canAct(user, item)) return send(res, 403, { error: 'not_your_order' });
-    if (OWNER_ONLY.has(to) && role !== 'owner') return send(res, 403, { error: 'owner_only' });
     if (FLOW.indexOf(to) !== FLOW.indexOf(item.status) + 1) return send(res, 409, { error: 'not_next_step' });
     const need = gate(item, to, proofsOf(id));
     if (need.length) return send(res, 409, { error: 'missing', missing: need });
@@ -1489,21 +1476,19 @@ async function api(req, res, url, user) {
     const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
     const items = q('SELECT * FROM items');
     const spentWeek = q1("SELECT COALESCE(SUM(amount_rmb),0) s FROM ledger WHERE kind='expense' AND created_at>=?", weekAgo).s;
-    const attention = items.map(i => itemView(i)).filter(i => i.missing.length && !['arrived', 'rated'].includes(i.status)).map(i => ({ id: i.id, title: i.title, missing: i.missing, status: i.status }));
-    const ready = items.filter(i => i.status === 'qc_ok').map(i => ({ id: i.id, title: i.title }));
-    const soon = items.filter(i => ['bought', 'domestic', 'warehouse', 'photos'].includes(i.status)).map(i => ({ id: i.id, title: i.title, status: i.status }));
+    const attention = items.map(i => itemView(i)).filter(i => i.missing.length && i.status !== 'arrived').map(i => ({ id: i.id, title: i.title, missing: i.missing, status: i.status }));
     return send(res, 200, {
       new_this_week: items.filter(i => i.created_at >= weekAgo).length,
-      to_warehouse_this_week: items.filter(i => i.warehouse_at && i.warehouse_at >= weekAgo).length,
+      arrived_this_week: items.filter(i => i.arrived_at && i.arrived_at >= weekAgo).length,
       spent_week_rmb: spentWeek, commission_week_rmb: spentWeek * Number(getSetting('commission', '0.05')),
       counts: Object.fromEntries(FLOW.map(s => [s, items.filter(i => i.status === s).length])),
-      attention, consolidation: ready.length >= 2 || (ready.length >= 1 && soon.length) ? { ready, soon } : null,
+      attention,
       per_agent: agentList().map(a => {
         const mine = items.filter(i => i.agent_id === a.id);
         const qs = q('SELECT * FROM quotes WHERE agent_id=?', a.id);
         const spent = q1("SELECT COALESCE(SUM(amount_rmb),0) s FROM ledger WHERE kind='expense' AND agent_id=?", a.id).s;
         const rated = mine.filter(i => i.rating);
-        return { id: a.id, name: a.name, active: a.active, commission: commissionFor(a.id), open: mine.filter(i => !['arrived', 'rated'].includes(i.status)).length,
+        return { id: a.id, name: a.name, active: a.active, commission: commissionFor(a.id), open: mine.filter(i => i.status !== 'arrived').length,
           offers: qs.length, approved: qs.filter(x => x.status === 'approved').length, spent_rmb: spent,
           rating: rated.length ? rated.reduce((s, i) => s + ({ good: 10, ok: 6, bad: 2 }[i.rating] || 5), 0) / rated.length : null };
       })
